@@ -1,4 +1,6 @@
 """Summaries on a local model server (step 37).
 
-``base`` is light (the runner imports it). The server clients arrive in step 37b.
+``base`` and ``options`` are light (the runner, the factory and the API import them). The
+clients live in ``http``, ``openai_compat`` and ``ollama``, and ``build`` builds them; nothing
+imports those until a real backend is chosen.
 """

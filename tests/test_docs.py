@@ -18,7 +18,6 @@ from earmark import sources
 from earmark.api.app import STORE_UNAVAILABLE_DETAIL, create_app
 from earmark.config import Settings, env_var
 from earmark.db import open_database
-from earmark.fakes import FAKE_NOW
 from earmark.jobs import JobStore
 from earmark.models import FORM_FIELDS, TranscriptionRequest, UploadFields
 from earmark.recipients import RecipientPolicy
@@ -1748,6 +1747,10 @@ def test_deploy_doc_summaries_section() -> None:
         "host.docker.internal",
         "--data-binary @request.json",
         "do not fit the model's context",
+        "OLLAMA_NO_CLOUD",
+        ":local",
+        "doctor --online",
+        "router mode",
     ):
         assert needle in text, needle
     for number in range(1, 11):
@@ -1759,24 +1762,13 @@ def test_claude_md_states_summaries_are_local_only() -> None:
     assert "Summaries are local only" in flat
     assert "EARMARK_LLM_API_KEY" in flat
     assert "truncate: false" in flat
+    assert ":local" in flat
 
 
-def test_until_step_37b_notes_match_the_factory(tmp_path: Path) -> None:
-    """The docs say the real server types do not run yet exactly while the factory refuses them."""
-    from earmark.artifacts import ArtifactStore
-    from earmark.config import ConfigError
-    from earmark.pipeline import factory
-    from earmark.pipeline.factory import BuildContext
-
-    def refused(name: str) -> bool:
-        settings = _settings(tmp_path, llm_backend=name)
-        ctx = BuildContext(settings, ArtifactStore(tmp_path / "data"), lambda: FAKE_NOW)
-        try:
-            factory.SUMMARIZERS[name](ctx)
-        except ConfigError as exc:
-            return "step 37b" in str(exc)
-        return False
-
-    stubbed = all(refused(name) for name in ("ollama", "llama_cpp", "vllm"))
-    for doc in ("README.md", "docs/deploy.md", ".env.example"):
-        assert ("Until step 37b" in _flat(read_doc(doc))) == stubbed, doc
+def test_no_step_37b_notes_left() -> None:
+    """The interim notes (the real server types do not run yet) are gone from every document and
+    every source file; docs/PLAN.md and docs/steps/ keep the history."""
+    for doc in ("README.md", "docs/deploy.md", ".env.example", "CLAUDE.md", "docs/ARCHITECTURE.md"):
+        assert "37b" not in read_doc(doc), doc
+    for path in sorted((ROOT / "src" / "earmark").rglob("*.py")):
+        assert "37b" not in path.read_text(encoding="utf-8"), path.relative_to(ROOT)

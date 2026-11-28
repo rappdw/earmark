@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import sqlite3
 import sys
 import types
@@ -14,6 +15,7 @@ import httpx2
 import pytest
 from pydantic import SecretStr
 
+from earmark import fetch
 from earmark.config import Settings
 from earmark.db import APPLICATION_ID, MIGRATIONS, SCHEMA_VERSION, open_database
 from earmark.doctor import ONLINE_TIMEOUT_S, Probes, run_doctor
@@ -576,24 +578,375 @@ def test_llm_fake_warns(tmp_path: Path) -> None:
     assert "fake summarizer" in result.detail
 
 
-@pytest.mark.parametrize("backend", ["ollama", "llama_cpp", "vllm"])
-def test_llm_real_backend_fails_until_step_37b(tmp_path: Path, backend: str) -> None:
-    result = status(make_settings(tmp_path, llm_backend=backend), "llm")
-    assert result.status == "fail"
-    assert "EARMARK_LLM_BACKEND" in result.detail
-    assert "step 37b" in result.detail
+def llm_settings(tmp_path: Path, backend: str, **overrides: Any) -> Settings:
+    values: dict[str, Any] = {
+        "llm_backend": backend,
+        "llm_base_url": "http://ollama:11434",
+        "llm_model": "example-model",
+        "llm_context_tokens": 131072,
+    }
+    values.update(overrides)
+    return make_settings(tmp_path, **values)
 
 
-def test_llm_check_makes_no_request_and_names_no_secret(tmp_path: Path) -> None:
-    settings = make_settings(
-        tmp_path,
-        llm_backend="ollama",
-        llm_base_url="http://ollama:11434",
-        llm_api_key=SecretStr("sentinel-llm-key-77"),
+OFFLINE_DETAIL = ", output up to 8192 tokens, transcript up to 400000 characters, timeout 3600 s, "
+
+
+@pytest.mark.parametrize(
+    ("backend", "head"),
+    [
+        ("ollama", "ollama at ollama:11434, model example-model, num_ctx 131072"),
+        ("llama_cpp", "llama_cpp at ollama:11434, model example-model"),
+        ("vllm", "vllm at ollama:11434, model example-model"),
+    ],
+)
+def test_llm_configured(tmp_path: Path, backend: str, head: str) -> None:
+    settings = llm_settings(
+        tmp_path, backend, llm_context_tokens=131072 if backend == "ollama" else None
     )
     result = status(settings, "llm")
+    assert result == CheckResult("llm", "ok", head + OFFLINE_DETAIL + "no API key")
+    keyed = llm_settings(
+        tmp_path,
+        backend,
+        llm_api_key=SecretStr("sentinel-llm-key-77"),
+        llm_context_tokens=131072 if backend == "ollama" else None,
+    )
+    detail = status(keyed, "llm").detail
+    assert detail.endswith("API key set")
+    assert "sentinel-llm-key-77" not in detail
+
+
+@pytest.mark.parametrize(
+    ("overrides", "needle"),
+    [
+        ({"llm_base_url": None}, "EARMARK_LLM_BASE_URL: required"),
+        ({"llm_model": None}, "EARMARK_LLM_MODEL: required"),
+        ({"llm_context_tokens": None}, "EARMARK_LLM_CONTEXT_TOKENS: required"),
+        ({"llm_model": "gpt-oss:120b-cloud"}, "names an Ollama cloud model"),
+    ],
+    ids=["no-url", "no-model", "no-context", "cloud-model"],
+)
+def test_llm_config_error_fails(tmp_path: Path, overrides: dict[str, Any], needle: str) -> None:
+    result = status(llm_settings(tmp_path, "ollama", **overrides), "llm")
+    assert result.status == "fail"
+    assert needle in result.detail
+    assert "120b-cloud" not in result.detail
+
+
+@pytest.mark.parametrize(("backend", "server"), [("llama_cpp", "llama-server"), ("vllm", "vLLM")])
+def test_llm_context_ignored_warns(tmp_path: Path, backend: str, server: str) -> None:
+    result = status(llm_settings(tmp_path, backend), "llm")
+    assert result.status == "warn"
+    assert result.detail.endswith(
+        f"; EARMARK_LLM_CONTEXT_TOKENS is ignored: {server} reports its own context"
+    )
+
+
+def test_llm_check_makes_no_request_and_names_no_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hits: list[str] = []
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        hits.append("called")
+        raise AssertionError("the offline llm check made a request")
+
+    monkeypatch.setattr(fetch.NetworkTransport, "handle_request", refuse)
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    settings = llm_settings(tmp_path, "ollama", llm_api_key=SecretStr("sentinel-llm-key-77"))
+    result = status(settings, "llm")
+    assert result.status == "ok"
     assert "sentinel-llm-key-77" not in result.detail
-    assert "ollama:11434" not in result.detail
+    assert hits == []
+
+
+# -- the model server, online ---------------------------------------------------------------------
+
+
+class Server:
+    """A MockTransport handler: routes by (method, path), records every request."""
+
+    def __init__(self, routes: Mapping[tuple[str, str], Any]) -> None:
+        self.routes = dict(routes)
+        self.requests: list[tuple[str, str]] = []
+        self.bodies: list[Any] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        key = (request.method, request.url.path)
+        self.requests.append(key)
+        self.bodies.append(json.loads(request.content) if request.content else None)
+        reply = self.routes.get(key)
+        if isinstance(reply, Exception):
+            raise reply
+        if reply is None:
+            return httpx2.Response(404, json={"error": "MARKSERVER"})
+        if isinstance(reply, tuple):
+            return httpx2.Response(reply[0], json=reply[1])
+        return httpx2.Response(200, json=reply)
+
+    def probes(self) -> Probes:
+        return Probes(llm_transport=httpx2.MockTransport(self))
+
+
+def online(tmp_path: Path, backend: str, server: Server, **overrides: Any) -> CheckResult:
+    settings = llm_settings(tmp_path, backend, **overrides)
+    return status(settings, "llm server", online=True, probes=server.probes())
+
+
+OLLAMA_ROUTES: dict[tuple[str, str], Any] = {
+    ("GET", "/api/version"): {"version": "0.40.19"},
+    ("POST", "/api/show"): {
+        "details": {"format": "gguf", "family": "MARKSERVER"},
+        "model_info": {"general.architecture": "gptoss", "gptoss.context_length": 131072},
+    },
+    ("GET", "/api/ps"): {
+        "models": [
+            {
+                "name": "example-model:latest",
+                "model": "example-model:latest",
+                "context_length": 65536,
+            }
+        ]
+    },
+}
+
+
+def test_llm_online_ollama(tmp_path: Path) -> None:
+    server = Server(OLLAMA_ROUTES)
+    result = online(tmp_path, "ollama", server)
+    assert server.requests == [
+        ("GET", "/api/version"),
+        ("POST", "/api/show"),
+        ("GET", "/api/ps"),
+    ]
+    assert server.bodies[1] == {"model": "example-model:local"}
+    assert result == CheckResult(
+        "llm server",
+        "ok",
+        "Ollama 0.40.19 at ollama:11434: example-model is a local model, training context "
+        "131072, loaded with context 65536",
+    )
+
+
+def test_llm_online_ollama_not_loaded(tmp_path: Path) -> None:
+    server = Server({**OLLAMA_ROUTES, ("GET", "/api/ps"): {"models": []}})
+    result = online(tmp_path, "ollama", server)
+    assert result.status == "ok"
+    assert result.detail.endswith("training context 131072, not loaded now")
+
+
+def test_llm_online_ollama_load_state_unknown(tmp_path: Path) -> None:
+    server = Server({**OLLAMA_ROUTES, ("GET", "/api/ps"): (500, {})})
+    assert online(tmp_path, "ollama", server).detail.endswith("load state unknown")
+
+
+def test_llm_online_ollama_too_old_fails(tmp_path: Path) -> None:
+    server = Server({**OLLAMA_ROUTES, ("GET", "/api/version"): {"version": "0.40.16"}})
+    result = online(tmp_path, "ollama", server)
+    assert result.status == "fail"
+    assert result.detail.startswith("Ollama 0.40.16 at ollama:11434 is older than 0.40.17")
+    assert server.requests == [("GET", "/api/version")]
+
+
+def test_llm_online_ollama_missing_or_cloud_model_fails(tmp_path: Path) -> None:
+    server = Server({**OLLAMA_ROUTES, ("POST", "/api/show"): (404, {"error": "MARKSERVER"})})
+    result = online(tmp_path, "ollama", server)
+    assert result == CheckResult(
+        "llm server",
+        "fail",
+        "ollama:11434 has no local model example-model; pull it with ollama pull "
+        "example-model (a cloud model is refused)",
+    )
+
+
+def test_llm_online_ollama_context_over_training_warns(tmp_path: Path) -> None:
+    server = Server(OLLAMA_ROUTES)
+    result = online(tmp_path, "ollama", server, llm_context_tokens=262144)
+    assert result.status == "warn"
+    assert (
+        "EARMARK_LLM_CONTEXT_TOKENS (262144) is more than the model's training context "
+        "(131072), so Ollama uses 131072"
+    ) in result.detail
+
+
+def test_llm_online_ollama_mlx_warns(tmp_path: Path) -> None:
+    show = {**OLLAMA_ROUTES[("POST", "/api/show")], "details": {"format": "safetensors"}}
+    result = online(tmp_path, "ollama", Server({**OLLAMA_ROUTES, ("POST", "/api/show"): show}))
+    assert result.status == "warn"
+    assert "safetensors format (Ollama's MLX runner)" in result.detail
+
+
+def test_llm_online_ollama_training_context_from_details(tmp_path: Path) -> None:
+    show = {"details": {"format": "gguf", "context_length": 32768}, "model_info": {}}
+    result = online(tmp_path, "ollama", Server({**OLLAMA_ROUTES, ("POST", "/api/show"): show}))
+    assert "training context 32768" in result.detail
+
+
+LLAMA_ROUTES: dict[tuple[str, str], Any] = {
+    ("GET", "/props"): {"default_generation_settings": {"n_ctx": 131072}, "total_slots": 1}
+}
+
+
+def test_llm_online_llama_cpp(tmp_path: Path) -> None:
+    server = Server(LLAMA_ROUTES)
+    result = online(tmp_path, "llama_cpp", server, llm_context_tokens=None)
+    assert result == CheckResult(
+        "llm server",
+        "ok",
+        "llama-server at ollama:11434: context 131072 tokens per slot, 1 slot(s)",
+    )
+    assert server.requests == [("GET", "/props")]
+
+
+def test_llm_online_llama_cpp_small_context_warns(tmp_path: Path) -> None:
+    routes = {
+        ("GET", "/props"): {"default_generation_settings": {"n_ctx": 10000}, "total_slots": 1}
+    }
+    result = online(tmp_path, "llama_cpp", Server(routes), llm_context_tokens=None)
+    assert result.status == "warn"
+    assert "that leaves less than 4096 tokens for the transcript and instructions" in result.detail
+
+
+def test_llm_online_llama_cpp_slots_warn(tmp_path: Path) -> None:
+    routes = {
+        ("GET", "/props"): {"default_generation_settings": {"n_ctx": 131072}, "total_slots": 4}
+    }
+    result = online(tmp_path, "llama_cpp", Server(routes), llm_context_tokens=None)
+    assert result.status == "warn"
+    assert "4 slot(s)" in result.detail
+    assert "run it with -np 1, so one request has the whole context" in result.detail
+
+
+def test_llm_online_llama_cpp_router_mode_fails(tmp_path: Path) -> None:
+    routes = {("GET", "/props"): {"role": "router"}}
+    result = online(tmp_path, "llama_cpp", Server(routes), llm_context_tokens=None)
+    assert result.status == "fail"
+    assert "could not read the context size from llama-server" in result.detail
+
+
+VLLM_ROUTES: dict[tuple[str, str], Any] = {
+    ("GET", "/version"): {"version": "0.34.0"},
+    ("GET", "/v1/models"): {"data": [{"id": "example-model", "max_model_len": 131072}]},
+}
+
+
+def test_llm_online_vllm(tmp_path: Path) -> None:
+    result = online(tmp_path, "vllm", Server(VLLM_ROUTES), llm_context_tokens=None)
+    assert result == CheckResult(
+        "llm server", "ok", "vLLM 0.34.0 at ollama:11434: example-model, max_model_len 131072"
+    )
+    no_version = {k: v for k, v in VLLM_ROUTES.items() if k[1] != "/version"}
+    result = online(tmp_path, "vllm", Server(no_version), llm_context_tokens=None)
+    assert result.status == "ok"
+    assert result.detail.startswith("vLLM version unknown at ollama:11434: example-model")
+
+
+def test_llm_online_vllm_model_not_listed_warns(tmp_path: Path) -> None:
+    models = {"data": [{"id": f"m{i}\nMARK", "max_model_len": 1000} for i in range(8)]}
+    server = Server({**VLLM_ROUTES, ("GET", "/v1/models"): models})
+    result = online(tmp_path, "vllm", server, llm_context_tokens=None)
+    assert result.status == "warn"
+    assert (
+        "ollama:11434 does not list model example-model (it lists: m0 MARK, m1 MARK"
+        in result.detail
+    )
+    assert "m5" not in result.detail
+
+
+def test_llm_online_cap_vs_context_warns(tmp_path: Path) -> None:
+    result = online(
+        tmp_path,
+        "llama_cpp",
+        Server(LLAMA_ROUTES),
+        llm_context_tokens=None,
+        llm_max_transcript_chars=1_000_000,
+    )
+    assert result.status == "warn"
+    assert (
+        "a transcript at the cap (EARMARK_LLM_MAX_TRANSCRIPT_CHARS, about 250000 tokens at 4 "
+        "characters a token) and EARMARK_LLM_MAX_OUTPUT_TOKENS (8192) may not fit the "
+        "131072-token context"
+    ) in result.detail
+
+
+def test_llm_online_skipped_when_offline_failed(tmp_path: Path) -> None:
+    server = Server(OLLAMA_ROUTES)
+    result = online(tmp_path, "ollama", server, llm_context_tokens=None)
+    assert result == CheckResult("llm server", "skip", "offline check failed")
+    assert server.requests == []
+
+
+def test_llm_online_not_run_for_none_and_fake(tmp_path: Path) -> None:
+    for backend in ("none", "fake"):
+        settings = make_settings(tmp_path, llm_backend=backend)
+        assert "llm server" not in check(settings, online=True, probes=Server({}).probes())
+
+
+def test_llm_online_unreachable_fails(tmp_path: Path) -> None:
+    server = Server({("GET", "/api/version"): httpx2.ConnectError("MARKSERVER refused")})
+    result = online(tmp_path, "ollama", server)
+    assert result == CheckResult(
+        "llm server",
+        "fail",
+        "the model server at ollama:11434 could not be reached: ConnectError",
+    )
+
+
+def test_llm_online_never_prints_server_text(tmp_path: Path) -> None:
+    routes = {
+        ("GET", "/api/version"): {"version": "0.40.19", "note": "MARKSERVER"},
+        ("POST", "/api/show"): {
+            "details": {"format": "gguf", "family": "MARKSERVER"},
+            "model_info": {"general.architecture": "gptoss", "gptoss.context_length": 131072},
+            "template": "MARKSERVER",
+        },
+        ("GET", "/api/ps"): {"models": [{"name": "MARKSERVER", "context_length": 1}]},
+    }
+    assert "MARKSERVER" not in online(tmp_path, "ollama", Server(routes)).detail
+    for status_code in (400, 401, 500):
+        failing = Server({("GET", "/api/version"): (status_code, {"error": "MARKSERVER"})})
+        assert "MARKSERVER" not in online(tmp_path, "ollama", failing).detail
+    llama = {
+        ("GET", "/props"): {"default_generation_settings": {"n_ctx": 131072}, "x": "MARKSERVER"}
+    }
+    result = online(tmp_path, "llama_cpp", Server(llama), llm_context_tokens=None)
+    assert "MARKSERVER" not in result.detail
+    hostile = {**VLLM_ROUTES, ("GET", "/version"): {"version": "MARKSERVER and spaces"}}
+    result = online(tmp_path, "vllm", Server(hostile), llm_context_tokens=None)
+    assert "MARKSERVER" not in result.detail
+    assert "version unknown" in result.detail
+
+
+@pytest.mark.parametrize(
+    ("backend", "routes"),
+    [("ollama", OLLAMA_ROUTES), ("llama_cpp", LLAMA_ROUTES), ("vllm", VLLM_ROUTES)],
+)
+def test_llm_online_sends_no_prompt(tmp_path: Path, backend: str, routes: dict[Any, Any]) -> None:
+    server = Server(routes)
+    online(tmp_path, backend, server, llm_context_tokens=131072 if backend == "ollama" else None)
+    assert server.requests
+    for _, path in server.requests:
+        assert not path.endswith(("/chat", "/chat/completions", "input_tokens", "/tokenize"))
+
+
+def test_llm_online_key_sent_as_header_only(tmp_path: Path) -> None:
+    seen: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request)
+        return Server(LLAMA_ROUTES)(request)
+
+    settings = llm_settings(
+        tmp_path, "llama_cpp", llm_context_tokens=None, llm_api_key=SecretStr("sentinel-llm-key-77")
+    )
+    results = check(
+        settings, online=True, probes=Probes(llm_transport=httpx2.MockTransport(handler))
+    )
+    assert results["llm server"].status == "ok"
+    assert [r.headers["authorization"] for r in seen] == ["Bearer sentinel-llm-key-77"]
+    assert "sentinel-llm-key-77" not in str(seen[0].url)
+    assert "sentinel-llm-key-77" not in results["llm server"].detail
 
 
 def ntfy_settings(tmp_path: Path, **overrides: Any) -> Settings:

@@ -717,6 +717,14 @@ def test_llm_base_url_accepted(given: str) -> None:
         ("http://", cfg.LLM_URL_SHAPE),
         ("127.0.0.1:11434", cfg.LLM_URL_SHAPE),
         ("http://127.0.0.1:99999", cfg.LLM_URL_SHAPE),
+        ("http://2130706433:1", cfg.LLM_URL_NUMERIC_HOST),
+        ("http://0x7f000001", cfg.LLM_URL_NUMERIC_HOST),
+        ("http://017700000001", cfg.LLM_URL_NUMERIC_HOST),
+        ("http://134744072", cfg.LLM_URL_NUMERIC_HOST),
+        ("http://0x08080808:11434", cfg.LLM_URL_NUMERIC_HOST),
+        ("http://127.1", cfg.LLM_URL_NUMERIC_HOST),
+        ("http://ollama.0x1", cfg.LLM_URL_NUMERIC_HOST),
+        ("http://123", cfg.LLM_URL_NUMERIC_HOST),
     ],
 )
 def test_llm_base_url_refused(monkeypatch: pytest.MonkeyPatch, given: str, message: str) -> None:
@@ -775,6 +783,13 @@ def test_is_local_ip() -> None:
         assert not local(no), no
 
 
+def test_reads_as_number() -> None:
+    for yes in ("0", "123", "0x", "0X1f", "a.123", "a.0xff.", "2130706433"):
+        assert cfg.reads_as_number(yes), yes
+    for no in ("ollama", "llm1", "1password", "0xg", "x0x1", "123.lan", "a.b"):
+        assert not cfg.reads_as_number(no), no
+
+
 def test_is_local_host_name() -> None:
     for yes in (
         "localhost",
@@ -804,6 +819,9 @@ def test_is_local_host_name() -> None:
         "::1",
         "a..internal",
         ".internal",
+        "2130706433",
+        "0x7f000001",
+        "a.123",
     ):
         assert not cfg.is_local_host_name(no), no
 

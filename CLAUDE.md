@@ -21,8 +21,7 @@ resolves or downloads the audio, transcribes it, caches the transcript, emails t
 transcript note and the instructions to the destination as two Markdown attachments, and
 sends an ntfy push. A `/v1` summary request (step 37) sends a transcript and instructions to a
 local model server on the Spark and keeps the result for its client; no cloud model, no mail,
-no push. Step 37a builds the summary jobs on a fake summarizer; the Ollama, llama-server and
-vLLM clients are step 37b, so until then only `EARMARK_LLM_BACKEND=fake` runs. On the Spark the worker runs the GPU image (`Dockerfile.gpu`, step 26),
+no push. On the Spark the worker runs the GPU image (`Dockerfile.gpu`, step 26),
 which builds CTranslate2 with CUDA. A `/v1` upload is transcribed and kept for its client,
 with no mail and no push.
 
@@ -156,8 +155,10 @@ The whole repo's layout is "Repo layout" in `docs/ARCHITECTURE.md`.
   locked CPU wheel. No `pip install` anywhere. `get_cuda_device_count() >= 1` does not
   prove the build; a transcription on the Spark does.
 - **Summaries are local only** (step 37). `EARMARK_LLM_BASE_URL` must name a loopback or
-  private address or a local name, checked at load and again at every connect. There is no
-  cloud backend, and none is added without the operator. No silent truncation: a summary is
+  private address or a local name, checked at load and again at every connect; a host that
+  reads as a number is refused at load. There is no cloud backend, and none is added without
+  the operator. Ollama is asked for `<model>:local`, and a cloud model name is refused at
+  startup. No silent truncation: a summary is
   stored only when the server provably read the whole input and the model stopped on its
   own. Ollama is called only through `/api/chat` with `truncate: false` and `shift: false`,
   version 0.40.17 or later. The model server's error text is never copied into a job, a log

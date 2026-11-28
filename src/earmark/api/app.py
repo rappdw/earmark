@@ -19,6 +19,7 @@ from earmark.jobs import JobStore, open_job_store
 from earmark.models import JSON_FIELDS, REQUEST_ERROR_TYPES
 from earmark.staging import Staging
 from earmark.submission import Intake
+from earmark.summarize.options import SERVER_BACKENDS, LlmOptions
 from earmark.v1_jobs import SummaryLimits
 
 logger = logging.getLogger(__name__)
@@ -90,6 +91,10 @@ def create_app(
     settings: Settings, *, store: JobStore | None = None, max_upload_bytes: int | None = None
 ) -> FastAPI:
     token = require_api_token(settings)
+    if settings.llm_backend in SERVER_BACKENDS:
+        # The worker's own check: a missing or cloud-model setting stops the API too, so jobs
+        # never queue for a worker that cannot run them. It contacts no server.
+        LlmOptions.from_settings(settings)
     store = store if store is not None else open_job_store(settings)
     policy = settings.recipient_policy()
     staging = Staging(settings.data_dir)

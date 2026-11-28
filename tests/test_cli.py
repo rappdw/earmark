@@ -242,6 +242,24 @@ def test_serve_store_error_exits_1(
     assert fake_uvicorn.calls == []
 
 
+@pytest.mark.usefixtures("restore_root_logging")
+def test_serve_exits_2_on_llm_config_error(
+    monkeypatch: pytest.MonkeyPatch, fake_uvicorn: _UvicornCalls, tmp_path: Path
+) -> None:
+    from earmark.summarize.options import CONTEXT_REQUIRED
+
+    monkeypatch.setenv("EARMARK_API_TOKEN", SERVE_TOKEN)
+    monkeypatch.setenv("EARMARK_LLM_BACKEND", "ollama")
+    monkeypatch.setenv("EARMARK_LLM_BASE_URL", "http://ollama:11434")
+    monkeypatch.setenv("EARMARK_LLM_MODEL", "example-model")
+    result = runner.invoke(app, ["serve"])
+    assert result.exit_code == 2
+    assert CONTEXT_REQUIRED in result.stderr
+    assert fake_uvicorn.calls == []
+    assert not (tmp_path / "data").exists()
+    assert SERVE_TOKEN not in result.stdout + result.stderr
+
+
 def test_cli_import_is_light() -> None:
     code = (
         "import sys, earmark.cli\n"

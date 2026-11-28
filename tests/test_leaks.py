@@ -628,6 +628,79 @@ def test_summary_job_leaks_nothing(tmp_path: Path, log_stream: io.StringIO) -> N
             assert marker.encode() not in data, (name, marker)
 
 
+def test_summary_job_leaks_nothing_on_stub(tmp_path: Path, log_stream: io.StringIO) -> None:
+    from typer.testing import CliRunner
+
+    from earmark.cli import app as cli_app
+    from tests.llm_stub import (
+        CHAT,
+        LLAMA_COUNT,
+        LlmStub,
+        StubReply,
+        chat_completion,
+        llama_input_tokens,
+        llama_props,
+    )
+    from tests.summary_env import summary_env
+
+    key = "sentinel-llm-key-37"
+    echo = f"echo {SUMMARY_TRANSCRIPT} {SUMMARY_INSTRUCTIONS} {SUMMARY_OUTPUT}"
+    script = {
+        ("GET", "/props"): [llama_props(131072)] * 3,
+        ("POST", LLAMA_COUNT): [llama_input_tokens(100)] * 3,
+        ("POST", CHAT): [
+            chat_completion(SUMMARY_OUTPUT),
+            StubReply(400, json.dumps({"error": {"message": echo}}).encode()),
+            StubReply(500, json.dumps({"error": echo}).encode()),
+        ],
+    }
+    with (
+        LlmStub(script) as stub,
+        summary_env(
+            tmp_path,
+            backend="llama_cpp",
+            stub=stub,
+            no_dedupe=True,
+            max_attempts=1,
+            settings_overrides={"llm_api_key": key},
+        ) as v1,
+    ):
+        job_id = v1.submit_summary(transcript=SUMMARY_TRANSCRIPT, instructions=SUMMARY_INSTRUCTIONS)
+        assert v1.run().status == "done"
+        assert "MARKOUTPUT" in v1.summary(job_id).text  # the check can see it
+        assert v1.client.delete(f"/v1/jobs/{job_id}").status_code == 200
+        failed = []
+        for suffix in ("x", "y"):
+            failed.append(
+                v1.submit_summary(
+                    transcript=SUMMARY_TRANSCRIPT + suffix, instructions=SUMMARY_INSTRUCTIONS
+                )
+            )
+            assert v1.run().status == "failed"
+        errors = [
+            *(v1.client.get(f"/v1/jobs/{j}").text for j in failed),
+            *(v1.client.get(f"/jobs/{j}").text for j in failed),
+        ]
+        listing = v1.client.get("/jobs").text
+        files = _v1_bytes(tmp_path / "data")
+        shown = CliRunner().invoke(cli_app, ["jobs"], env={"EARMARK_DATA_DIR": str(v1.data_dir)})
+        assert all(r.headers["authorization"] == f"Bearer {key}" for r in stub.requests)
+        assert stub.unscripted == []
+    text = log_stream.getvalue()
+    assert "summary of" in text
+    assert "MARKECHO" not in text
+    for marker in ("MARKTRANSCRIPT", "MARKINSTR", "MARKOUTPUT", key):
+        assert marker not in text
+        for shown_text in (*errors, listing, shown.output):
+            assert marker not in shown_text
+        assert "earmark.db" in files
+        for name, data in files.items():
+            assert marker.encode() not in data, (name, marker)
+    assert all(
+        "the model server at 127.0.0.1:11434" in e for e in (json.loads(errors[0])["error"],)
+    )
+
+
 def test_summary_enqueue_log_line(tmp_path: Path, log_stream: io.StringIO) -> None:
     from tests.summary_env import summary_env
 

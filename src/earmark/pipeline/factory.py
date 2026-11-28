@@ -37,7 +37,6 @@ from earmark.pipeline.stages import (
 )
 from earmark.pipeline.worker import Worker, heartbeat_interval
 from earmark.staging import Staging
-from earmark.summarize.base import NOT_BUILT_YET
 
 logger = logging.getLogger(__name__)
 
@@ -95,10 +94,9 @@ def _ntfy_notifier(ctx: BuildContext) -> Notifier | None:
 
 
 def _local_summarizer(ctx: BuildContext) -> Summarizer:
-    # Step 37b replaces this body with the lazy import of earmark.summarize.build.
-    raise ConfigError(
-        [f"{env_var('llm_backend')}: {NOT_BUILT_YET.format(backend=ctx.settings.llm_backend)}"]
-    )
+    from earmark.summarize.build import build_summarizer
+
+    return build_summarizer(ctx.settings)
 
 
 RESOLVERS: Final[Mapping[str, Builder[Resolver]]] = {

@@ -4,7 +4,8 @@ import signal
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from earmark.pipeline.runner import Pipeline
 from earmark.pipeline.stages import OutgoingMail
 from earmark.pipeline.worker import Heartbeat, Worker, heartbeat_interval
 from tests.factories import make_episode, new_podcast_job, new_upload_job, new_url_job
+from tests.llm_stub import CHAT, LlmStub, StubReply, chat_completion, script_for
 from tests.pipeline_env import (
     CANON,
     CountingJobStore,
@@ -488,6 +490,83 @@ def test_summary_long_generation_keeps_its_lease(tmp_path: Path) -> None:
     assert counting_store(env).beats >= 2
     assert env.fakes.notifier.calls == []
     assert env.fakes.mailer.calls == []
+
+
+@contextmanager
+def _stub_summary_env(tmp_path: Path, stub: LlmStub, **env_kwargs: Any) -> Iterator[PipelineEnv]:
+    from earmark.config import Settings
+    from earmark.summarize.build import build_summarizer
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        llm_backend="llama_cpp",
+        llm_base_url="http://127.0.0.1:11434",
+        llm_model="example-model",
+        llm_timeout_seconds=env_kwargs.pop("timeout_s", 3600.0),
+    )
+    summarizer = build_summarizer(settings, transport=stub.transport())
+    fakes = make_fake_backends(tmp_path / "data")
+    backends = replace(fakes.backends(), summarizer=summarizer)
+    try:
+        yield make_env(tmp_path, fakes=fakes, backends=backends, **env_kwargs)
+    finally:
+        summarizer.close()
+
+
+def test_summary_long_generation_keeps_its_lease_on_the_stub(tmp_path: Path) -> None:
+    release = threading.Event()
+    script = script_for("llama_cpp", content="the summary")
+    script[("POST", CHAT)] = [chat_completion("the summary", hold=release)]
+    stale: list[list[Job]] = []
+    with (
+        LlmStub(script) as stub,
+        _stub_summary_env(
+            tmp_path, stub, store_type=CountingJobStore, lease_s=30, heartbeat_s=0.01
+        ) as env,
+    ):
+
+        def during_the_call() -> None:
+            try:
+                assert stub.wait_for("POST", CHAT)
+                store = counting_store(env)
+                env.clock.advance(31)
+                start = store.beats
+                assert store.wait_for_beats(start + 2)
+                stale.append(env.jobs.requeue_stale())
+            finally:
+                release.set()
+
+        helper = threading.Thread(target=during_the_call)
+        helper.start()
+        stage_summary_job(env.jobs, env.staging)
+        job = env.worker.run_once()
+        helper.join(10)
+        assert job is not None
+        assert job.status == "done"
+        assert stale == [[]]
+        assert counting_store(env).beats >= 2
+        assert env.fakes.notifier.calls == []
+        assert env.fakes.mailer.calls == []
+
+
+def test_summary_read_timeout_is_permanent(tmp_path: Path) -> None:
+    from earmark.summarize import http
+
+    hold = threading.Event()
+    script = script_for("llama_cpp", content="late")
+    script[("POST", CHAT)] = [StubReply(200, b"{}", hold=hold)]
+    with (
+        LlmStub(script) as stub,
+        _stub_summary_env(tmp_path, stub, timeout_s=0.2) as env,
+    ):
+        queued = stage_summary_job(env.jobs, env.staging)
+        job = env.worker.run_once()
+        hold.set()
+        assert job is not None
+        stored = _stored(env, queued)
+        assert (stored.status, stored.attempts) == ("failed", 1)
+        assert stored.error == http.TIMEOUT.format(host="127.0.0.1:11434", t="0.2")
 
 
 def test_summary_sigterm_during_the_call_releases_the_job(tmp_path: Path) -> None:

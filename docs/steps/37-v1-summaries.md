@@ -12,6 +12,12 @@ implemented, verified and committed on its own (see `docs/PLAN.md`, "Step 37"). 
 plan says "the verifier checks the whole step once", read: 37a's verifier checks phases 1–4
 and the criteria they meet, and 37b's checks phases 5–7 and the rest.
 
+**Step 37b is revised in section 10** (2026-11-28), against the code that 37a committed
+(`6ae932b`) and a fresh check of the three servers' latest releases. Sections 1–9 still hold
+for 37b except where section 10 changes them; where the two differ, section 10 wins. The 37b
+implementer and verifier start at section 10 and come back to sections 4–6 for the parts it
+names as unchanged.
+
 **The step can be built as briefed.** It is larger than step 36, so it is planned as **one step
 with two implementer passes** on a clean seam (section 3):
 
@@ -1733,3 +1739,1361 @@ steps. That is the orchestrator's choice to change.
 - Reasoning settings (`think`, reasoning effort); they are the server's configuration.
 - Unloading Whisper while the model server runs; it is not needed on 128 GB (2.6).
 - Speaker labels or any parsing of earshot's transcript; earmark passes it through verbatim.
+
+## 10. Step 37b: pass B, revised against the code
+
+Revised on 2026-11-28 for step 37b: phases 5–7 of section 3. This section stands on its own
+for 37b. It names the parts of sections 4–6 that still apply. Where the two differ, this
+section wins.
+
+### 10.0 Decisions the user should know about
+
+Three are product decisions. Each changes what the operator sees.
+
+- **P15. Ollama is only ever asked for a local model.** Ollama forwards a request for a
+  "cloud" model to ollama.com (10.2.2). A model named with a `:cloud` tag, or a tag ending in
+  `-cloud`, is sent there directly. A local name copied from a cloud model is forwarded as
+  well. So earmark does two things:
+  - It refuses a cloud model name when the settings are checked (a `ConfigError` from the
+    worker, `serve` and doctor).
+  - It asks Ollama for `<EARMARK_LLM_MODEL>:local`. Ollama's own rule then answers 404
+    instead of forwarding, and the job fails with `model not found … a cloud model is
+    refused`.
+
+  An operator cannot use an Ollama cloud model with earmark, even deliberately. The docs also
+  say to set `OLLAMA_NO_CLOUD=1` on the server.
+- **P16. A host name that reads as a number is refused when settings load.** The system
+  resolver reads `2130706433`, `0x7f000001` and `017700000001` as `127.0.0.1`, and
+  `134744072` as `8.8.8.8` (checked here with glibc's `getaddrinfo`). They pass today's check
+  as single-label names. From 37b, a host whose last label is all digits, or `0x` followed by
+  hex digits, is refused with its own message, `LLM_URL_NUMERIC_HOST`. That is the WHATWG URL
+  standard's "ends in a number" rule. The connect-time check would refuse the public ones
+  anyway; this makes the settings check say what it means. A compose service named only with
+  digits, such as `123`, is refused as well.
+- **P17. `serve` checks the summary settings at startup, as the worker does.** With a real
+  backend set, the API today accepts `POST /v1/summaries`, while the worker refuses to start
+  on a bad setting, so jobs would pile up queued. From 37b, `create_app` runs the same pure
+  check (`LlmOptions.from_settings`) for `ollama`, `llama_cpp` and `vllm`. `serve` then exits
+  2 with the same `ConfigError` text as the worker.
+  - The check contacts no server. The API still makes no outbound request.
+  - A bad summary setting therefore stops the API, transcriptions included. The worker
+    already stops on it, so nothing that works today stops working.
+
+Technical choices, for the record:
+
+- **P18.** A read timeout on a counting or version call (`/props`, `/tokenize`, `…/input_tokens`,
+  `/api/version`) is **transient**, with its own read deadline of `min(60 s,
+  EARMARK_LLM_TIMEOUT_SECONDS)`. Only the generating call's timeout is permanent (P11).
+- **P19.** vLLM's context error can say `contains at least N input tokens`, and vLLM 0.34.1rc0
+  makes `/tokenize` itself refuse a prompt over twice `max_model_len` with the same message
+  shape. Both are handled (10.5.4).
+- **P20.** Ollama's context refusals have three texts:
+  - its own;
+  - llama-server's, passed through;
+  - the MLX runner's `… exceeds the model's maximum context length (M tokens)`.
+
+  All three are matched, on HTTP 400, 413 and 500. The two integers are parsed when present.
+- **P21.** `/tokenize` answers are capped at 64 MiB, because vLLM returns every token id.
+  Completions are capped at 16 MiB and other metadata at 1 MiB, as section 5.4 said.
+
+### 10.1 Outcome
+
+When 37b is done, the following hold:
+
+- `EARMARK_LLM_BACKEND=ollama`, `llama_cpp` and `vllm` build real clients:
+  `factory._local_summarizer` lazily imports `summarize.build.build_summarizer`, and
+  `NOT_BUILT_YET` is gone.
+- Every request goes through `summarize.http.LocalEndpoint` over `LocalNetworkBackend`. The
+  backend resolves the host, refuses unless every address is loopback or private, and
+  connects to the address it checked. The endpoint follows no redirects, reads no proxy
+  variables, clears cookies, caps responses and never copies server text.
+- **Each server's fit check runs on every job** (section 5.4, as revised in 10.5).
+  - `llama_cpp` and `vllm` count the prompt's tokens before generating, and cross-check the
+    server's usage afterwards.
+  - `ollama` gates on version 0.40.17 or later, then calls `/api/chat` for `<model>:local`
+    with `truncate: false`, `shift: false` and `num_ctx`.
+- **Settings.** A host that reads as a number is refused at load. The worker, `serve` and the
+  offline doctor all refuse incomplete or cloud-model settings with one `ConfigError`.
+- **Doctor.**
+  - Offline, it reports the configured server.
+  - `doctor --online` adds `llm server`: Ollama's version and the model's training and loaded
+    context, llama-server's `n_ctx` and slots, or vLLM's `max_model_len`. It warns when a
+    transcript at the cap may not fit, and never sends a prompt.
+- **Tests.** The stub-server tests (`tests/llm_stub.py`) cover all three servers: end to end,
+  every context-error shape, the leak test with a server that echoes its input, the long
+  generation, and the read timeout.
+- **Docs.** The "Until step 37b" notes and "(step 37b)" markers are gone from the README,
+  `docs/deploy.md`, `.env.example`, `CLAUDE.md` and the source. `docs/ARCHITECTURE.md` was
+  updated by this revision (10.8).
+- `contract/api-v1.md`, `contract/samples/` and `compose.yaml` do not change.
+
+### 10.2 Findings
+
+#### 10.2.1 What 37a left (read at `6ae932b`)
+
+- **`src/earmark/summarize/base.py`** has every message of section 4.6, `check_result`,
+  `context_detail`, `clean_reason`, `parse_ollama_version` and `MIN_OLLAMA_VERSION`. It also
+  has `NOT_BUILT_YET`, which 37b deletes. `summarize/__init__.py`'s docstring says "The server
+  clients arrive in step 37b".
+- **`pipeline/factory.py`.**
+  - `_local_summarizer` raises `ConfigError([f"{env_var('llm_backend')}: {NOT_BUILT_YET…}"])`
+    and imports `NOT_BUILT_YET` at the top.
+  - `SUMMARIZERS` is as in 4.5.
+  - `build_worker` logs `llm=<backend>`.
+- **`config.py`.**
+  - `check_local_base_url`, `is_local_ip` and `is_local_host_name` are as in 4.4.
+  - `_DNS_LABEL` is `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?`, so an all-digit or `0x…` label
+    passes as a single-label name (P16).
+  - `LLM_MODEL_PATTERN` accepts `gpt-oss:120b-cloud` (P15).
+- **`doctor/checks.py` `OfflineChecks.llm`.** It returns `off` for `none` and warns for `fake`.
+  Otherwise it builds through `SUMMARIZERS`: today a `ConfigError`, so `FAIL`, else
+  `"<backend> summarizer"`.
+- **`doctor/online.py`** has no `llm` check. `Probes` has no `llm_transport`.
+- **`api/app.create_app`** builds `SummaryLimits` whenever `llm_backend != "none"`, and
+  validates nothing about the server. `cli.serve_command` catches `ApiTokenError` (exit 2) and
+  the store errors (exit 1), but not `ConfigError`.
+- **The tests 37b replaces or changes:**
+  - `tests/test_factory.py::test_real_summarizer_is_a_config_error_until_step_37b`;
+  - `tests/test_doctor.py::test_llm_real_backend_fails_until_step_37b`;
+  - `tests/test_doctor.py::test_llm_check_makes_no_request_and_names_no_secret`, which asserts
+    `ollama:11434` is not in the detail (37b's detail names the host);
+  - `tests/test_docs.py::test_until_step_37b_notes_match_the_factory`.
+- **The test helpers.**
+  - `tests/summary_env.py` has `summary_env(tmp_path, *, backend="fake", **kwargs)`, which sets
+    only `llm_backend` and `llm_model="example-model"` on the API's settings. The worker always
+    gets the fakes.
+  - It also has `summary_fakes`, `CallbackSummarizer`, `stage_summary_job`, `TRANSCRIPT` and
+    `INSTRUCTIONS`.
+  - `tests/v1_env.v1_env` takes `backends_hook` and `settings_overrides`.
+  - `tests/asr_stub.py` is the model for a unix-socket stub.
+  - `tests/http_helpers.py` has `StaticResolver` and `ScriptedNetwork` (canned raw responses
+    keyed by the host string connected to) and `raw_response`.
+- **The tests 37a already has**, which 37b keeps: everything in `test_api_v1_summaries.py`,
+  `test_summarize_base.py` and `test_runner.py`'s summary tests;
+  `test_leaks.py::test_summary_job_leaks_nothing`, on the fake; and `test_worker.py`'s
+  `test_summary_long_generation_keeps_its_lease`, which uses a blocking `CallbackSummarizer`.
+- **The 37a markers to clear.**
+  - `README.md` "Summaries": the "Until step 37b" paragraph, "step 37b adds a second check at
+    every connect", and the backend row's "(from step 37b)".
+  - `docs/deploy.md` 21.1: the "Until step 37b" paragraph.
+  - `docs/deploy.md` 21.2: "(step 37b)" and "from step 37b earmark".
+  - `docs/deploy.md` 21.5: "(step 37b)".
+  - `.env.example`: the "Until step 37b only none and fake run" comment.
+  - `CLAUDE.md` "The service today": "Step 37a builds … only `EARMARK_LLM_BACKEND=fake` runs".
+  - `src/earmark/summarize/__init__.py` and the comments in `factory.py` and `base.py`.
+- **The verifier's cosmetic notes** on `docs/deploy.md` 21.1–21.2 come from those markers. The
+  failure-table row `the model server at <host>` is right only once the clients exist. 37b
+  rewrites the 21.8 table (10.6.7).
+
+#### 10.2.2 The servers' latest releases, checked again on 2026-11-28
+
+The tags were listed through the GitHub API. The sources were fetched raw into `TMPDIR`, read,
+never executed, and deleted.
+
+- **Ollama.** The latest release is still **v0.40.19**, and **v0.40.20-rc0** is the newest tag.
+  At v0.40.20-rc0:
+  - `api/types.go` `ChatRequest` still has `Truncate *bool` and `Shift *bool`.
+  - **The non-native path** (`llm/llama_server.go` `completionPromptForRequest`):
+    `requestDisablesShift` → `noShiftNumPredict`, a 400 with the same `promptTooLongMessage` as
+    2.2. A runner launched without context shift returns the prompt unchanged when `truncate`
+    is false, so llama-server refuses it itself.
+  - **The native chat path** (`llamaServerRunner.Chat`, used when the model has no Ollama
+    renderer) runs the same `requestDisablesShift`/`noShiftNumPredict` check. Its messages are
+    not truncated when `truncate` is false (`truncateNativeChatMessages(…, truncate)`).
+  - **New since the plan was written: cloud models** (`server/routes.go` `ChatHandler`,
+    `internal/modelref/modelref.go`), the same at v0.40.17, v0.40.19 and v0.40.20-rc0:
+    - A model whose last `:`-suffix is `cloud`, or a tag that ends in `-cloud` with no `/` in
+      it, is `modelSourceCloud`. It is proxied to ollama.com (`proxyCloudJSONRequest`) before
+      any local model is looked up.
+    - A local model whose manifest has `RemoteHost` (a cloud model pulled as a stub, or copied
+      under another name) is forwarded to that host unless cloud is disabled
+      (`OLLAMA_NO_CLOUD`, or `disable_ollama_cloud` in `~/.ollama/server.json`, which give 403).
+      The forwarding host must be in `OLLAMA_REMOTES`, default `ollama.com`.
+    - A name with the suffix `:local` is `modelSourceLocal`. If that model has a `RemoteHost`,
+      `ChatHandler` answers **404** `model '…' not found` instead of forwarding. `/api/show` does
+      the same.
+    - `parseSourceSuffix` takes the last `:`. Its suffix (trimmed, case-insensitive) is
+      `cloud`, `local`, or a `-cloud` tag without `/`. A second suffix on the base is an error
+      (`use either :local or :cloud, not both`).
+    - The `:local` suffix exists at v0.30.0 too, so every version earmark accepts has it.
+
+    This is P15.
+  - **The MLX runner** (`mlxrunner/`, for safetensors models: `Model.IsMLX()` is `ModelFormat
+    == "safetensors"`):
+    - `ChatHandler` forces `truncate = false` for it.
+    - Its `Runner.Prepare` refuses a prompt of at least the **model's maximum context**
+      (`r.contextLength = m.MaxContextLength()`, not `num_ctx`). The refusal is HTTP 400
+      `input length (N tokens) exceeds the model's maximum context length (M tokens)`, passed
+      on as `{"error": …}`.
+    - It caps generation to that maximum. There is no truncation path.
+
+    So for an MLX model, `num_ctx` is not the limit. earmark's `prompt_eval_count + eval_count
+    <= num_ctx` check can then fail a summary that used more, which is safe. Doctor warns
+    about the format (10.5.6). Whether Ollama's Linux arm64 build ships the MLX runner was not
+    checked.
+  - `ShowResponse` has `details.format`, `details.context_length` (omitempty), `model_info`,
+    `remote_model` and `remote_host`. `ProcessModelResponse` (`/api/ps`) has `name`, `model`
+    and `context_length`.
+- **llama.cpp.** The latest release is still **v1.1.0** (2026-11-26). The newest daily
+  pre-release is **b12835** (2026-11-28). In both `tools/server/server.cpp`:
+  - `GET /props` and `POST /v1/chat/completions/input_tokens` (`post_chat_completions_tok`) are
+    registered;
+  - `exceed_context_size_error` is still a 400 carrying `n_prompt_tokens` and `n_ctx`
+    (`server-common.cpp`, `server-context.cpp` `send_error`);
+  - `--context-shift` is still off by default (`common/arg.cpp`).
+
+  New since the plan, off by default: `--tools` (shell and file tools), `--agent`, MCP servers
+  and an MCP CORS proxy. `server.cpp` refuses to start with them on a non-loopback address
+  without an API key. They are driven by the web UI, not run on a plain chat completion. The
+  docs say not to enable them (10.6.7). In router mode (`--models-dir`), `/props` has no
+  `default_generation_settings`, so earmark fails with "could not read the context size". The
+  docs say to run one model per server.
+- **vLLM.** The latest release is still **v0.34.0**, and **v0.34.1rc0** is the newest tag. In
+  `vllm/renderers/params.py`, in both:
+  - the token check reads `This model's maximum context length is X tokens. However, your
+    prompt contains {qualifier}N input tokens, …`, where `qualifier` is `"at least "` when the
+    tokenizer stopped at the limit plus one;
+  - the character pre-check reads `… your prompt contains N characters (more than …`.
+
+  **New in v0.34.1rc0:**
+  - `resolve_max_tokenize_tokens` gives `/tokenize` a limit of `max(2 × max_model_len,
+    131072)` (or `--max-tokenize-tokens`, `VLLM_MAX_TOKENIZE_TOKENS`).
+  - A longer prompt makes `/tokenize` answer 400 with the same message shape.
+  - In that 400, "maximum context length is X" is the tokenize limit, not the model's
+    context, so earmark must not report X as the context.
+  - `TokenizeResponse` is still `{count, max_model_len, tokens, token_strs}`.
+
+  This is P19.
+- **Nothing found that sends a prompt off the machine** in llama-server or vLLM on a plain
+  chat completion.
+
+#### 10.2.3 The numeric host forms (P16)
+
+- `httpx2` 2.16.2 (installed) keeps `2130706433`, `0x7f000001` and `017700000001` as host
+  names (`URL.raw_host`). `127.1` is kept too, and `0177.0.0.1` is an `InvalidURL`.
+- `ipaddress.ip_address` refuses all of them.
+- glibc `getaddrinfo` (no DNS query) gives:
+  - `2130706433`, `0x7f000001`, `017700000001` and `127.1` → `127.0.0.1`;
+  - `134744072` and `0x08080808` → `8.8.8.8`.
+- So **the connect-time check already catches the public forms**: `LocalNetworkBackend`
+  checks every resolved address. The settings check is what misleads, and P16 fixes it.
+
+#### 10.2.4 Dead ends
+
+- **Checking `/api/show`'s `remote_host` on every Ollama job** instead of the `:local`
+  suffix. It costs one more call, races a model swap, and the suffix makes Ollama itself
+  refuse.
+- **Rejecting numeric host names inside `_DNS_LABEL`.** The rule is about the last label
+  only, so it is a separate check with its own message.
+- **Building the summarizer in `create_app` to validate.** That would import the clients into
+  the API for no gain. `LlmOptions.from_settings` is pure and light.
+- **Making the stub TCP.** Sockets are blocked in the suite. The unix-socket stub plus
+  `ScriptedNetwork` for the connect policy covers both halves, as for the remote ASR client.
+
+### 10.3 Files
+
+| File | Change |
+|---|---|
+| `src/earmark/config.py` | `LLM_URL_NUMERIC_HOST`, `reads_as_number`; `check_local_base_url` and `is_local_host_name` use it (10.4.1). |
+| `src/earmark/summarize/options.py` (new, light) | `ServerBackend`, `SERVER_BACKENDS`, `LlmOptions`, `parse_ollama_source`, `ollama_model_ref`, the `ConfigError` texts (10.4.2). |
+| `src/earmark/summarize/http.py` (new) | `LocalAddressError`, `LocalNetworkBackend`, `Reply`, `LocalEndpoint`, the caps and the shared messages (10.4.3). |
+| `src/earmark/summarize/openai_compat.py` (new) | `OpenAICompatSummarizer` (`llama_cpp`, `vllm`) (10.4.4). |
+| `src/earmark/summarize/ollama.py` (new) | `OllamaSummarizer` (10.4.5). |
+| `src/earmark/summarize/build.py` (new) | `build_summarizer` (10.4.6). |
+| `src/earmark/summarize/base.py` | Delete `NOT_BUILT_YET` and its comment. |
+| `src/earmark/summarize/__init__.py` | Docstring: `base` and `options` are light; the clients live in `http`, `openai_compat` and `ollama`, built by `build`. |
+| `src/earmark/pipeline/factory.py` | `_local_summarizer` imports `build_summarizer` inside the function; drop the `NOT_BUILT_YET` import. |
+| `src/earmark/api/app.py` | `create_app` runs `LlmOptions.from_settings` for the three backends (P17). |
+| `src/earmark/cli.py` | `serve_command` catches `ConfigError`: message to stderr, exit 2. |
+| `src/earmark/doctor/__init__.py` | `Probes.llm_transport`. |
+| `src/earmark/doctor/checks.py` | `OfflineChecks.llm` for the three backends (10.4.7). |
+| `src/earmark/doctor/online.py` | `llm_server` and its call from `run_online` (10.4.7). |
+| `tests/llm_stub.py` (new) | The unix-socket stub and reply builders (10.6.0). |
+| `tests/summary_env.py` | `stub=`, and defaults for the real backends (10.6.0). |
+| `tests/test_summarize_backends.py` (new), `tests/test_summarize_http.py` (new), `tests/test_summarize_options.py` (new) | 10.6. |
+| `tests/test_api_v1_summaries.py`, `tests/test_leaks.py`, `tests/test_worker.py`, `tests/test_factory.py`, `tests/test_doctor.py`, `tests/test_config.py`, `tests/test_docs.py`, `tests/test_cli.py`, `tests/test_stages.py` | 10.6. |
+| `README.md`, `docs/deploy.md`, `.env.example`, `CLAUDE.md` | 10.6.7. |
+| `docs/ARCHITECTURE.md` | Already edited by this revision (10.8). Change it only where the code had to differ, and say so in the report. |
+
+No new dependency. httpx2 and httpcore2 are core dependencies already.
+
+### 10.4 Interfaces
+
+Signatures, names, settings, message texts and file names are binding. The snippets are
+illustrative.
+
+#### 10.4.1 `config.py`
+
+```python
+LLM_URL_NUMERIC_HOST: Final = (
+    "must not be a host name that reads as a number, such as 2130706433 or 0x7f000001; "
+    "write the address in dotted form, such as http://127.0.0.1:11434"
+)
+
+
+def reads_as_number(name: str) -> bool:
+    """True when the last label (lower-cased, one trailing dot ignored) is all decimal
+    digits, or 0x followed by zero or more hex digits (the URL standard's rule)."""
+```
+
+- In `check_local_base_url`, when `ipaddress.ip_address(hostname)` fails and
+  `reads_as_number(hostname)` holds, it raises `ValueError(LLM_URL_NUMERIC_HOST)` before the
+  local-name test. `http://127.1` therefore gets this message, and `http://ollama.0x1` does
+  too.
+- `is_local_host_name` returns `False` when `reads_as_number(name)` holds.
+- Nothing else in 4.4 changes.
+
+#### 10.4.2 `summarize/options.py` (light)
+
+It imports the standard library, `pydantic.SecretStr`, `earmark.config` and
+`earmark.endpoint` only. No httpx2.
+
+```python
+ServerBackend = Literal["ollama", "llama_cpp", "vllm"]
+SERVER_BACKENDS: Final = ("ollama", "llama_cpp", "vllm")
+CONTEXT_HEADROOM_TOKENS: Final = 1024
+OllamaSource = Literal["local", "cloud"]
+
+
+@dataclass(frozen=True, slots=True)
+class LlmOptions:
+    backend: ServerBackend
+    base_url: str  # validated by Settings, no trailing slash
+    model: str
+    api_key: SecretStr | None
+    context_tokens: int | None  # ollama only; None for the other two
+    max_output_tokens: int
+    timeout_s: float
+    max_transcript_chars: int
+
+    @property
+    def host(self) -> str:  # endpoint.host_label(base_url)
+        ...
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> Self:
+        """Every problem in one ConfigError; ValueError for none or fake (a caller bug)."""
+        ...
+
+
+def parse_ollama_source(model: str) -> tuple[str, OllamaSource | None]: ...
+def ollama_model_ref(model: str) -> str: ...
+```
+
+**`parse_ollama_source`** mirrors Ollama's `modelref.parseSourceSuffix`:
+
+1. Strip the input, and take the last `:`. With none, the answer is `(model, None)`.
+2. Strip the suffix after it, and lower-case it.
+3. A suffix of `cloud` gives `(before, "cloud")`, and `local` gives `(before, "local")`.
+4. If the suffix has no `/` and ends in `-cloud`, the answer is `(before + ":" + suffix without
+   -cloud, "cloud")`.
+5. Otherwise the answer is `(model, None)`.
+
+Examples:
+
+- `gpt-oss:120b` → `("gpt-oss:120b", None)`;
+- `gpt-oss:120b-cloud` → `("gpt-oss:120b", "cloud")`;
+- `gpt-oss:cloud` → `("gpt-oss", "cloud")`;
+- `x:Local` → `("x", "local")`;
+- `registry.example.com:5000/m-cloud` → `(…, None)`, because the suffix has a `/`.
+
+**`ollama_model_ref(model)`** is `model` when its source is `"local"`, else `f"{model}:local"`.
+
+**`from_settings` problems**, in this order, all collected. `{backend}` is the setting's value.
+No input value appears in a message.
+
+| Constant | Text | When |
+|---|---|---|
+| `URL_REQUIRED` | `EARMARK_LLM_BASE_URL: required when EARMARK_LLM_BACKEND={backend} (the model server's root URL, such as http://ollama:11434)` | `llm_base_url is None` |
+| `MODEL_REQUIRED` | `EARMARK_LLM_MODEL: required when EARMARK_LLM_BACKEND={backend} (the model name the server serves, such as gpt-oss:120b)` | `llm_model is None` |
+| `CLOUD_MODEL` | `EARMARK_LLM_MODEL: names an Ollama cloud model (a :cloud tag, or a tag ending in -cloud), which Ollama would send off this machine; use a model Ollama runs itself` | `ollama` and source `cloud` |
+| `MODEL_SUFFIXES` | `EARMARK_LLM_MODEL: has more than one :local or :cloud suffix` | `ollama`, source not `None`, and the base also has a source |
+| `CONTEXT_REQUIRED` | `EARMARK_LLM_CONTEXT_TOKENS: required when EARMARK_LLM_BACKEND=ollama (the context earmark asks Ollama for, num_ctx, such as 131072)` | `ollama`, context `None` |
+| `CONTEXT_TOO_SMALL` | `EARMARK_LLM_CONTEXT_TOKENS: must be at least EARMARK_LLM_MAX_OUTPUT_TOKENS + 1024 ({need})` | `ollama`, context below `max_output + 1024` |
+
+For `llama_cpp` and `vllm`, `context_tokens` is `None` even when the setting is set. Doctor
+warns about that (10.4.7).
+
+#### 10.4.3 `summarize/http.py`
+
+```python
+METADATA_MAX_BYTES: Final = 1 * MIB
+TOKENIZE_MAX_BYTES: Final = 64 * MIB
+COMPLETION_MAX_BYTES: Final = 16 * MIB
+ERROR_MAX_BYTES: Final = 64 * 1024
+CONNECT_TIMEOUT_S: Final = 10.0
+METADATA_TIMEOUT_S: Final = 60.0
+
+
+class LocalAddressError(PermanentError):
+    """The model server's host is, or resolves to, an address that is not local."""
+
+
+class LocalNetworkBackend(httpcore2.NetworkBackend):
+    def __init__(
+        self, resolve: Resolve = system_resolve, *, inner: httpcore2.NetworkBackend | None = None
+    ) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Reply:
+    status: int
+    data: object  # parsed JSON; None for an error body that is empty or not JSON
+    retry_after_s: float | None = None
+
+
+class LocalEndpoint:
+    def __init__(
+        self,
+        options: LlmOptions,
+        *,
+        transport: httpx2.BaseTransport | None = None,
+        resolve: Resolve = system_resolve,
+        network: httpcore2.NetworkBackend | None = None,
+        timeout_s: float | None = None,  # doctor's probe timeout; None: the settings'
+    ) -> None: ...
+
+    @property
+    def host(self) -> str: ...
+
+    def get(self, path: str, /, *, max_bytes: int = METADATA_MAX_BYTES) -> Reply: ...
+
+    def post(
+        self,
+        path: str,
+        body: Mapping[str, object],
+        /,
+        *,
+        max_bytes: int = METADATA_MAX_BYTES,
+        generation: bool = False,
+    ) -> Reply: ...
+
+    def failure(self, reply: Reply) -> PermanentError | TransientError: ...
+
+    def close(self) -> None: ...
+```
+
+**`LocalNetworkBackend`** is `fetch.GuardedNetworkBackend` with the opposite policy.
+
+- It parses an IP literal (brackets and a zone stripped). It copies the five-line helper
+  instead of importing `fetch._parse_literal`.
+- A literal that fails `config.is_local_ip` raises `LocalAddressError(LOCAL_REFUSED_LITERAL)`.
+- A name is resolved with `resolve(host, port)`:
+  - An `OSError`, or no addresses, raises `TransientError(UNRESOLVED)`.
+  - Any address that fails `is_local_ip` raises `LocalAddressError(LOCAL_REFUSED)`, naming
+    the first such address. Nothing is connected.
+- It connects to each checked address in order, through `inner` (default
+  `httpcore2.SyncBackend()`). It passes on `ConnectError` and `ConnectTimeout` and tries the
+  next. The last error is re-raised.
+- `connect_unix_socket` raises `PermanentError(UNIX)`.
+- `<host>` in these messages is the connect host, cut to 100 characters.
+
+**`LocalEndpoint`** builds its client like `RemoteAsrEngine._get_client`:
+
+- the client is `httpx2.Client(transport=…, trust_env=False, follow_redirects=False,
+  headers={"User-Agent": USER_AGENT, "Accept": "application/json"})`;
+- the transport is `transport or fetch.NetworkTransport(LocalNetworkBackend(resolve,
+  inner=network))`.
+
+For every request:
+
+- It calls `client.cookies.clear()` first.
+- It adds `Authorization: Bearer <key>` when a key is set, as a per-request header.
+- **The timeout.** A generating call has read and write `options.timeout_s`. Any other call
+  has `min(METADATA_TIMEOUT_S, options.timeout_s)`. With `timeout_s` given (doctor), every
+  call uses that. Connect and pool are `CONNECT_TIMEOUT_S`, capped by `timeout_s` when given.
+- **A POST body** is `json.dumps(body, ensure_ascii=False, separators=(",", ":"))` in UTF-8,
+  sent with `Content-Type: application/json`.
+- **The answer.**
+  - 3xx raises `PermanentError(REDIRECT)`.
+  - 2xx reads at most `max_bytes`. More raises `PermanentError(TOO_LARGE)`. JSON that does not
+    parse raises `PermanentError(UNREADABLE)`. Otherwise it returns `Reply(status, data)`.
+  - Any other status reads at most `ERROR_MAX_BYTES` and stops reading. It parses JSON when it
+    can (`data=None` otherwise), and returns `Reply(status, data, retry_after_s=…)`, with
+    `fetch.parse_retry_after` applied to `Retry-After`.
+  - The caller checks the context-error shapes first, then raises `endpoint.failure(reply)`.
+- **The exceptions.**
+  - `httpx2.ReadTimeout` on a generating call raises `PermanentError(TIMEOUT)` (P11).
+  - `httpx2.ReadTimeout` on any other call raises `TransientError(SLOW)` (P18).
+  - Any other `httpx2.TimeoutException`, a `TransportError` or a `DecodingError` raises
+    `TransientError(UNREACHABLE)`.
+  - `httpx2.InvalidURL` raises `PermanentError("invalid EARMARK_LLM_BASE_URL")`.
+  - An `EarmarkError` raised by the network backend propagates unchanged.
+
+**`failure(reply)`**, for a non-2xx `Reply`:
+
+| Status | Result |
+|---|---|
+| 401, 403 | `PermanentError(REFUSED_AUTH)` |
+| 404 | `PermanentError(NOT_FOUND)` |
+| 408, 429, 500–599 | `TransientError(FAILED, retry_after_s=reply.retry_after_s)` |
+| anything else | `PermanentError(REJECTED)` |
+
+**Messages.** `{host}` is `options.host`, `{t}` is formatted with `:g`, and `{mib}` is
+`max_bytes // MIB`.
+
+| Constant | Text |
+|---|---|
+| `REDIRECT` | `the model server at {host} answered with a redirect (HTTP {status}); redirects are not followed, check EARMARK_LLM_BASE_URL` |
+| `REFUSED_AUTH` | `the model server at {host} refused the request: HTTP {status} (check EARMARK_LLM_API_KEY)` |
+| `NOT_FOUND` | `the model server at {host} answered HTTP 404 (check EARMARK_LLM_BASE_URL, the server's root URL, EARMARK_LLM_BACKEND and EARMARK_LLM_MODEL)` |
+| `FAILED` | `the model server at {host} failed: HTTP {status}` |
+| `REJECTED` | `the model server at {host} rejected the request: HTTP {status}` |
+| `UNREADABLE` | `the model server at {host} returned a response earmark cannot read` |
+| `TOO_LARGE` | `the model server at {host} returned more than {mib} MiB` |
+| `TIMEOUT` | `the model server at {host} did not answer within {t} s (EARMARK_LLM_TIMEOUT_SECONDS)` |
+| `SLOW` | `the model server at {host} did not answer within {t} s; it may be busy or loading` |
+| `UNREACHABLE` | `the model server at {host} could not be reached: {ExceptionType}` |
+| `LOCAL_REFUSED` | `refusing to send the transcript to {host}: it resolves to {address}, which is not a loopback or private address` |
+| `LOCAL_REFUSED_LITERAL` | `refusing to send the transcript to {host}: {address} is not a loopback or private address` |
+| `UNRESOLVED` | `could not resolve the model server {host}` |
+| `UNIX` | `refusing to connect to the model server over a unix socket` |
+
+No message ever includes a body, a header value, the transcript, the instructions or the
+output.
+
+#### 10.4.4 `summarize/openai_compat.py`
+
+```python
+PROMPT_SLACK_TOKENS: Final = 8
+
+
+class OpenAICompatSummarizer:
+    def __init__(self, options: LlmOptions, endpoint: LocalEndpoint) -> None: ...
+
+    @property
+    def backend(self) -> str: ...  # options.backend: "llama_cpp" or "vllm"
+
+    @property
+    def model(self) -> str: ...  # options.model
+
+    @property
+    def max_output_tokens(self) -> int: ...
+
+    def summarize(self, request: SummaryInput, /) -> SummaryResult: ...
+
+    def close(self) -> None: ...
+```
+
+The algorithm is in 10.5.3 and 10.5.4. Its messages:
+
+| Constant | Text |
+|---|---|
+| `LLAMA_NO_CONTEXT` | `could not read the context size from llama-server at {host} (GET /props); run one model per server, not router mode` |
+| `LLAMA_NO_COUNT` | `llama-server at {host} cannot count a prompt's tokens (POST /v1/chat/completions/input_tokens); update llama.cpp (v1.1.0 has it)` |
+| `VLLM_NO_COUNT` | `could not count the prompt's tokens at vLLM on {host} (POST /tokenize)` |
+| `USAGE_MISSING` | `the model server did not report token counts; earmark checked the prompt's size before the call only` |
+
+#### 10.4.5 `summarize/ollama.py`
+
+```python
+class OllamaSummarizer:
+    def __init__(self, options: LlmOptions, endpoint: LocalEndpoint) -> None: ...
+
+    # backend "ollama"; model, max_output_tokens, summarize, close as above
+```
+
+Its messages:
+
+| Constant | Text |
+|---|---|
+| `OLLAMA_TOO_OLD` | `Ollama {version} at {host} is older than 0.40.17, the first release that refuses an over-long prompt instead of cutting it; upgrade it` |
+| `OLLAMA_NO_MODEL` | `model not found on {host} as a local model; check EARMARK_LLM_MODEL (ollama pull {model}); a cloud model is refused` |
+| `OLLAMA_USAGE_MISSING` | `the model server did not report token counts; earmark relied on Ollama refusing an over-long prompt` |
+
+- `{version}` is the reported string when it fully matches `[0-9A-Za-z.+-]{1,40}`, else
+  `unknown`.
+- `{model}` is `options.model`, the operator's setting, without `:local`.
+
+Two helpers are shared by both clients and the doctor. They live in `ollama.py` and are
+imported by `openai_compat.py` from there, or both live in a private `_parse.py`; the
+implementer chooses.
+
+- `def positive_int(value: object) -> int | None`: an `int` that is not a `bool` and is
+  greater than 0.
+- `def clean_version(text: object) -> str`.
+
+#### 10.4.6 `summarize/build.py`
+
+```python
+def build_summarizer(
+    settings: Settings,
+    *,
+    transport: httpx2.BaseTransport | None = None,
+    resolve: Resolve = system_resolve,
+    network: httpcore2.NetworkBackend | None = None,
+) -> OllamaSummarizer | OpenAICompatSummarizer:
+    """Build the client without making a request. ConfigError from LlmOptions."""
+```
+
+It logs exactly one INFO line:
+
+`summaries: <backend> at <host>, model <model>, output up to <n> tokens, timeout <t:g> s`
+
+For `ollama` it appends `, num_ctx <c>`.
+
+`factory._local_summarizer(ctx)` is `from earmark.summarize.build import build_summarizer;
+return build_summarizer(ctx.settings)`.
+
+#### 10.4.7 Doctor
+
+`Probes` gains `llm_transport: httpx2.BaseTransport | None = None  # the model server, in
+tests`.
+
+**Offline `llm`** (replaces 37a's last line):
+
+- `none` and `fake` are unchanged.
+- For the three servers it builds through `SUMMARIZERS` (no request). A `ConfigError` is
+  `FAIL` with `config_text(exc)`. The summarizer is closed.
+- **`ok`** reads `<backend> at <host>, model <model>`, then:
+  - for `ollama`, `, num_ctx <c>`;
+  - then `, output up to <n> tokens, transcript up to <cap> characters, timeout <t:g> s, `;
+  - then `API key set` or `no API key`.
+- **`warn`** is the same text, plus
+  `; EARMARK_LLM_CONTEXT_TOKENS is ignored: <llama-server|vLLM> reports its own context`, for
+  `llama_cpp` or `vllm` with the setting set.
+
+**Online `llm server`** is `def llm_server(settings: Settings, probes: Probes) -> CheckResult`
+in `doctor/online.py`. `run_online` calls it for the three servers, after the ntfy checks and
+before `api server`, inside `guarded`. It is `skip` (`offline check failed`) when `llm` failed.
+
+- It builds `LocalEndpoint(LlmOptions.from_settings(s), transport=probes.llm_transport,
+  timeout_s=probes.timeout_s)`, so the local-only connect policy applies. It closes it in
+  `finally`.
+- An `EarmarkError` from any call is `FAIL` with `exc.message`.
+- It sends no chat request and no prompt.
+- The warnings join with `; ` after the `ok` text. Any warning makes the status `warn`.
+
+**`ollama`:**
+
+1. `GET /api/version`. It fails with `OLLAMA_TOO_OLD` as the job would.
+2. `POST /api/show {"model": ollama_model_ref(model)}`. A 404 is `FAIL`:
+   `<host> has no local model <model>; pull it with ollama pull <model> (a cloud model is
+   refused)`. Any other non-2xx is `FAIL` with `endpoint.failure(reply).message`.
+3. The training context is `model_info["<model_info['general.architecture']>.context_length"]`,
+   else `details.context_length`. Both go through `positive_int`, else `unknown`.
+4. `GET /api/ps`. The loaded context is the `context_length` of the entry whose `name` or
+   `model` equals the source-stripped model, or that name plus `:latest` when it has no tag.
+   Any error or a bad shape gives `load state unknown`.
+5. `ok`: `Ollama <v> at <host>: <model> is a local model, training context <N|unknown>,
+   <loaded with context <M>|not loaded now|load state unknown>`.
+
+   The warnings:
+   - `EARMARK_LLM_CONTEXT_TOKENS (<c>) is more than the model's training context (<N>), so
+     Ollama uses <N>`;
+   - when `details.format == "safetensors"`: `the model is in safetensors format (Ollama's
+     MLX runner), whose limit is the model's own context, not num_ctx; a summary that uses
+     more than EARMARK_LLM_CONTEXT_TOKENS fails`;
+   - the cap warning below, with the context `min(c, N)`.
+
+**`llama_cpp`:**
+
+1. `GET /props`: `n_ctx` from `default_generation_settings`, and `total_slots`. A bad `n_ctx`
+   is `FAIL` with `LLAMA_NO_CONTEXT`.
+2. `ok`: `llama-server at <host>: context <n> tokens per slot, <s|unknown> slot(s)`.
+
+   The warnings:
+   - when `n < max_output + 4096`: `that leaves less than 4096 tokens for the transcript and
+     instructions after EARMARK_LLM_MAX_OUTPUT_TOKENS`;
+   - when `s > 1`: `run it with -np 1, so one request has the whole context`;
+   - the cap warning.
+
+**`vllm`:**
+
+1. `GET /version`, optional: `{"version": str}` cleaned, else `version unknown`. Any error is
+   ignored.
+2. `GET /v1/models`: the entry whose `id` equals the model, and its `max_model_len`.
+3. `ok`: `vLLM <v> at <host>: <model>, max_model_len <n>`.
+
+   The warnings:
+   - when the model is not listed, `warn`: `<host> does not list model <model> (it lists:
+     …)`, with at most 5 ids, each collapsed and cut to 100 characters, as `probe_models` does;
+   - the cap warning.
+
+**The cap warning**, for any known context `ctx`:
+
+- It applies when `max_transcript_chars // 4 + max_output > ctx`.
+- The text is `a transcript at the cap (EARMARK_LLM_MAX_TRANSCRIPT_CHARS, about <chars // 4>
+  tokens at 4 characters a token) and EARMARK_LLM_MAX_OUTPUT_TOKENS (<o>) may not fit the
+  <ctx>-token context`.
+
+Doctor never prints server text other than the cleaned version string and model ids, which
+are operator configuration.
+
+#### 10.4.8 API startup (`api/app.py`, `cli.py`)
+
+- In `create_app`, right after `require_api_token`, and before the store is opened: `if
+  settings.llm_backend in SERVER_BACKENDS: LlmOptions.from_settings(settings)`. It raises
+  `ConfigError`, and nothing is created on disk.
+- `serve_command` adds `except ConfigError as exc: typer.echo(str(exc), err=True); raise
+  typer.Exit(code=2) from None`. It names `earmark serve` nowhere new: the text is the same as
+  the worker's.
+
+### 10.5 Behaviour and edge cases
+
+#### 10.5.1 What a request looks like
+
+The same for all three: section 5.4's messages, built from `SummaryInput`:
+
+```json
+[
+  { "role": "system", "content": "<instructions>" },
+  { "role": "user", "content": "<transcript>" }
+]
+```
+
+The bodies:
+
+- **`llama_cpp` and `vllm` chat:**
+  `{"model": <model>, "messages": […], "max_tokens": <max_output>, "stream": false}`.
+- **`llama_cpp` count:** the identical body to `/v1/chat/completions/input_tokens`.
+- **`vllm` count:** `{"model": <model>, "messages": […], "add_generation_prompt": true}` to
+  `/tokenize`.
+- **`ollama`:** `{"model": "<model>:local", "messages": […], "stream": false, "truncate":
+  false, "shift": false, "options": {"num_ctx": <c>, "num_predict": <max_output>}}` to
+  `/api/chat`. The `:local` suffix is added only when the model has no explicit `:local`.
+
+earmark sends no `temperature`, `think`, `tools` or `keep_alive`.
+
+#### 10.5.2 Parsing rules shared by all three
+
+- An integer field is read with `positive_int` (`bool` is not an int). A missing count is
+  `None`.
+- A field with an unexpected type is treated as missing for counts. For the text it makes the
+  answer unreadable, apart from `content: null`, which is `""`. `check_result` then gives
+  `NO_TEXT`.
+- `finish_reason` and `done_reason` are taken as `str | None`. `check_result` cleans them for
+  messages.
+- `SummaryResult.model` is always `options.model`, never the server's echo (P9).
+- `message.thinking`, `message.reasoning_content` and `message.reasoning` are never read.
+
+#### 10.5.3 `llama_cpp`
+
+1. `GET /props`.
+   - Non-2xx: `endpoint.failure(reply)`, so a 503 while loading is transient.
+   - 2xx without a positive `default_generation_settings.n_ctx`: `LLAMA_NO_CONTEXT`.
+2. `POST /v1/chat/completions/input_tokens`.
+   - 404: `LLAMA_NO_COUNT`.
+   - Any status whose `error.type == "exceed_context_size_error"`: `CONTEXT_REFUSED`, with
+     `context_detail(n_prompt_tokens, n_ctx)`.
+   - Other non-2xx: `failure`.
+   - 2xx without a positive `input_tokens`: `UNREADABLE`.
+3. `N + max_output > ctx`: `CONTEXT_COUNTED` (prompt `N`, output, need, context `ctx`). There
+   is no chat request.
+4. The chat call, `generation=True`, capped at `COMPLETION_MAX_BYTES`.
+   - An `exceed_context_size_error`: `CONTEXT_REFUSED` as in step 2.
+   - Other non-2xx: `failure`.
+5. On 2xx:
+   - `choices` must be a non-empty list whose first element is a dict with a dict `message`.
+     Otherwise the answer is `UNREADABLE`.
+   - With both counts: `prompt_tokens < N − 8` is `CONTEXT_UNREAD` (seen, expected `N`), and
+     `prompt + completion > ctx` is `CONTEXT_OVERRUN`.
+   - With either count missing: the warning `USAGE_MISSING`, and neither check runs.
+   - The result carries `context_tokens=ctx`.
+
+#### 10.5.4 `vllm`
+
+1. `POST /tokenize`, capped at `TOKENIZE_MAX_BYTES`.
+   - A 400 whose `error.message`, lower-cased, contains `maximum context length`:
+     `CONTEXT_REFUSED` with `context_detail(None, None)`, that is "no token counts given". The
+     numbers in that message are the tokenize limit (10.2.2), so none are shown. There is no
+     chat request.
+   - A 404: `VLLM_NO_COUNT`.
+   - Other non-2xx: `failure`.
+   - 2xx without a positive `count` and `max_model_len`: `VLLM_NO_COUNT`.
+2. Steps 3–5 as for llama_cpp, with `ctx = max_model_len`. A chat 400 whose `error.message`
+   contains `maximum context length` is `CONTEXT_REFUSED`. Its integers are parsed with
+   `maximum context length is (\d+) tokens` (context) and `contains (?:at least )?(\d+) input
+   tokens` (prompt). The character pre-check's message gives the context only.
+3. vLLM's `abort`, `error` and `repetition` finish reasons reach `check_result` as `STOPPED`.
+
+#### 10.5.5 `ollama`
+
+1. `GET /api/version`.
+   - Non-2xx: `failure`.
+   - 2xx: a `version` that is a string and that `parse_ollama_version` reads as at least
+     `MIN_OLLAMA_VERSION`. Otherwise `OLLAMA_TOO_OLD` (a missing `version` shows `unknown`).
+     There is no chat request.
+2. `POST /api/chat`, `generation=True`.
+3. An error on **400, 413 or 500** is `CONTEXT_REFUSED`, permanent even on a 500, when its
+   text, lower-cased, contains any of these markers:
+   - `longer than the context length`;
+   - `exceeds the available context`;
+   - `context size`;
+   - `maximum context length`.
+
+   The text is `error` when it is a string, else `error.message`. For the integers, the
+   pattern `\((\d{1,9}) tokens\)` is found in the text. Exactly two matches give (prompt,
+   context), and any other number gives none. The matches cover llama-server's `request (N
+   tokens) exceeds the available context size (M tokens)` and the MLX runner's `input length
+   (N tokens) exceeds the model's maximum context length (M tokens)`. Ollama's own message has
+   no numbers.
+4. A 404 is `OLLAMA_NO_MODEL`. Any other non-2xx is `failure`.
+5. On 2xx:
+   - `done` must be `True`, and `message` a dict whose `content` is a string. Otherwise the
+     answer is `UNREADABLE`.
+   - The finish reason is `done_reason`.
+   - With both `prompt_eval_count` and `eval_count`, a sum over `num_ctx` is
+     `CONTEXT_OVERRUN`. With either missing, the warning is `OLLAMA_USAGE_MISSING`.
+   - The result carries `context_tokens=num_ctx`.
+
+#### 10.5.6 Edge cases
+
+- **A cloud model that is not named as one** (copied under a local name). `:local` makes
+  Ollama answer 404, so `OLLAMA_NO_MODEL`, permanent. Doctor shows the same before any job.
+- **An MLX (safetensors) model in Ollama.**
+  - A prompt over the model's own maximum gets the MLX 400, which is `CONTEXT_REFUSED`.
+  - A summary that used more than `num_ctx` but less than the model's maximum gets
+    `CONTEXT_OVERRUN`. That is a safe false refusal.
+  - Doctor warns about it.
+- **Retries.**
+  - A transient failure (unreachable, 5xx without a context marker, 408, 429, a slow metadata
+    call) keeps the staged input, and the job is requeued with `Retry-After` honoured.
+  - A permanent one ends the job, and the input is deleted (unchanged runner behaviour).
+- **A held generation past `EARMARK_LLM_TIMEOUT_SECONDS`** fails on the first attempt. The
+  stub's (or the server's) late write hits a closed socket, and the stub ignores
+  `BrokenPipeError`.
+- **The heartbeat during a generation over a real socket** is pinned by the stub variant of
+  the lease test (10.6.5).
+- **An API key** is sent on every call, the metadata calls included, and only as a header. It
+  is in `settings.secret_values()`, so the runner's `describe_error` and the log handler
+  redact it anyway.
+- **`EARMARK_LLM_BACKEND` changed to `none`** while jobs are queued: unchanged (5.5).
+- **`create_app` with a real backend and a stub running:** POST still makes no request. The
+  stub records none (10.6.2).
+- **Log lines** stay as 4.7 and 4.9, plus `build_summarizer`'s one line. No client logs a
+  body, a header or the server's text. A transient failure appears only through the runner's
+  usual retry line, which carries the earmark message.
+
+### 10.6 Tests
+
+Each acceptance criterion that 37b completes, mapped to the tests that prove it. Tests that
+37a wrote and that still hold are not repeated. Every test here runs with sockets blocked.
+
+#### 10.6.0 Fixtures and helpers
+
+Nothing comes from outside: every server answer is built in `tests/llm_stub.py` from the
+shapes in 2.2 and 10.2.2.
+
+**`tests/llm_stub.py`** is built like `tests/asr_stub.py`: a threaded `UnixStreamServer` in a
+short `tempfile.mkdtemp` directory, HTTP/1.1.
+
+```python
+@dataclass(frozen=True)
+class StubReply:
+    status: int = 200
+    body: bytes = b"{}"
+    headers: tuple[tuple[str, str], ...] = (("Content-Type", "application/json"),)
+    hold: threading.Event | None = None  # wait for it (10 s cap) before replying
+
+
+@dataclass(frozen=True)
+class LlmRequest:
+    method: str
+    path: str
+    headers: Mapping[str, str]  # names lower-cased
+    body: bytes
+
+    def json(self) -> Any: ...
+
+
+class LlmStub:
+    def __init__(self, script: Mapping[tuple[str, str], Sequence[StubReply]] = ...) -> None: ...
+    def add(self, method: str, path: str, *replies: StubReply) -> None: ...
+    def calls(self, method: str, path: str) -> list[LlmRequest]: ...
+    def wait_for(self, method: str, path: str, timeout: float = 5.0) -> bool: ...
+    def transport(self) -> httpx2.HTTPTransport: ...  # HTTPTransport(uds=...)
+```
+
+- `requests` is a list of every `LlmRequest`, in order.
+- Each `(method, path)` has a queue of replies, and each reply is used once. An unscripted or
+  exhausted route answers 418 `{"error": "unscripted"}` and is appended to `stub.unscripted`.
+- `__exit__` sets every hold event, shuts the server down and removes the directory.
+- The handler serves GET and POST, reads `Content-Length` bytes, and ignores
+  `BrokenPipeError` and `ConnectionResetError` when replying.
+
+**Builders** (each returns a `StubReply`):
+
+- `ollama_version(v)`;
+- `ollama_chat(content, done_reason="stop", prompt_eval_count=…, eval_count=…, thinking=None)`;
+- `ollama_too_long()`, the 400 of 2.2;
+- `ollama_error(status, text)`;
+- `ollama_show(training=131072, arch="gptoss", fmt="gguf")`;
+- `ollama_ps(name, context_length)`;
+- `llama_props(n_ctx, total_slots=1)`, `llama_input_tokens(n)`, `llama_exceeds(n_prompt,
+  n_ctx)`;
+- `vllm_tokenize(count, max_model_len)`, `vllm_too_long(max_len, n, *, at_least=False)`,
+  `vllm_too_many_chars(max_len, chars)`, `vllm_models(*(id, max_model_len))`,
+  `vllm_version(v)`;
+- `chat_completion(content, finish_reason="stop", prompt_tokens=…, completion_tokens=…, *,
+  usage=True, reasoning=None)`;
+- `script_for(backend, *, content, prompt, completion)`: the happy path for each backend, in
+  order.
+
+**`tests/summary_env.py`** changes like this:
+
+- `summary_env(tmp_path, *, backend="fake", stub: LlmStub | None = None, **kwargs)`.
+- For `ollama`, `llama_cpp` and `vllm`, the overrides default to
+  `llm_base_url="http://127.0.0.1:11434"` (and `llm_context_tokens=131072` for `ollama`)
+  before the caller's `settings_overrides`.
+- With `stub`, it chains a `backends_hook` (after any the caller gave) that sets
+  `summarizer=build_summarizer(Settings(_env_file=None, data_dir=tmp_path / "data",
+  **overrides), transport=stub.transport())`, and closes that summarizer when the context
+  exits.
+- The stub transport bypasses `LocalNetworkBackend`. That policy is tested on its own in
+  `tests/test_summarize_http.py`.
+
+`ScriptedNetwork`, `StaticResolver` and `raw_response` from `tests/http_helpers.py` drive the
+connect-policy tests.
+
+#### 10.6.1 Brief: "A summary job runs end to end against a fake OpenAI-compatible server on a unix socket, never reaches the mailer or the notifier, and serves the model's text byte for byte."
+
+In `tests/test_api_v1_summaries.py`:
+
+- **`test_summary_end_to_end_on_stub[llama_cpp|vllm|ollama]`**, as 6.1's first item:
+  - the served `text == TRICKY`;
+  - `model == "example-model"`;
+  - the chat request's `messages` are exact, including leading and trailing whitespace;
+  - `max_tokens`/`stream` for the OpenAI-compatible two; for Ollama, `model ==
+    "example-model:local"`, `truncate is False`, `shift is False`, `options == {"num_ctx":
+    131072, "num_predict": 8192}`, `stream is False`;
+  - the preflight order is `[GET /props, POST /v1/chat/completions/input_tokens, POST
+    /v1/chat/completions]`, `[POST /tokenize, POST /v1/chat/completions]` and `[GET
+    /api/version, POST /api/chat]`;
+  - `ForbiddenMailer`/`ForbiddenNotifier` are never called, and no `outbox/` exists;
+  - the stored record's `backend` is the backend, and its token counts are the stub's.
+- **`test_thinking_is_never_stored[llama_cpp|ollama]`**: the stub sends `reasoning_content`, or
+  Ollama's `thinking`, with `"MARKTHINK"`. It is in no file under the data directory and not
+  in the served body.
+
+#### 10.6.2 Brief: "An input over the cap is a 422 stating the cap; a test shows the handler makes no outbound request. An over-context input in the worker fails the job with the stated message, for each server's way of reporting it, and never stores a summary of part of the input."
+
+In `tests/test_api_v1_summaries.py`:
+
+- **`test_summary_handler_makes_no_outbound_request_with_a_server_configured`**:
+  - `backend="llama_cpp"` with a running `LlmStub`;
+  - `httpx2.HTTPTransport.handle_request`, `fetch.NetworkTransport.handle_request` and
+    `socket.socket.connect` are patched to raise `CalledError`;
+  - an over-cap POST answers 422 and a valid one 202;
+  - the patches were never hit, and `stub.requests == []`.
+
+`tests/test_summarize_backends.py`. Every case runs through the runner via `summary_env` and
+the stub, and asserts three things:
+
+- the job is `failed`;
+- `error` equals the exact message, which starts with the stated prefix;
+- there is no `summaries/<id>/`, and `uploads/` is empty.
+
+"No chat" means `stub.calls("POST", <chat path>) == []`.
+
+| Test | Script | Expected |
+|---|---|---|
+| `test_llama_cpp_refuses_before_generating` | props 16384; input_tokens 9000 | `CONTEXT_COUNTED` (9000, 8192, 17192, 16384); no chat |
+| `test_llama_cpp_count_refused` | input_tokens answers `llama_exceeds(70000, 65536)` | `CONTEXT_REFUSED` "70000 prompt tokens, 65536-token context"; no chat |
+| `test_llama_cpp_exceed_context_400` | props 65536; input_tokens 1000; chat `llama_exceeds(70000, 65536)` | `CONTEXT_REFUSED` with both integers |
+| `test_llama_cpp_read_less_than_counted` | input_tokens 50000; chat prompt_tokens 32000 | `CONTEXT_UNREAD` (32000 of 50000) |
+| `test_llama_cpp_context_shift_detected` | ctx 65536; input_tokens 50000; chat 50000 + 20000 | `CONTEXT_OVERRUN` |
+| `test_llama_cpp_slack[993-done|991-unread]` | input_tokens 1000; prompt_tokens 993 or 991 | done, or `CONTEXT_UNREAD` |
+| `test_llama_cpp_props_unreadable[missing|zero|true|string]` | 2xx props with a bad `n_ctx` | `LLAMA_NO_CONTEXT` |
+| `test_llama_cpp_props_503_is_transient` | props 503, then the happy path | queued after run 1, done after run 2 |
+| `test_llama_cpp_no_count_route` | input_tokens 404 | `LLAMA_NO_COUNT` |
+| `test_llama_cpp_usage_missing_warns` | chat without `usage` | done; `warnings == [USAGE_MISSING]` in the served view |
+| `test_vllm_refuses_before_generating` | tokenize 130000 / 131072 | `CONTEXT_COUNTED`; no chat |
+| `test_vllm_context_400[exact|at_least|characters]` | chat 400 in each of vLLM's three forms | `CONTEXT_REFUSED` with (n, x), (n, x), and the context only |
+| `test_vllm_tokenize_refuses_long_prompt` | tokenize 400 `vllm_too_long(262144, 262145, at_least=True)` | `CONTEXT_REFUSED` "no token counts given"; no chat |
+| `test_vllm_tokenize_unreadable` | tokenize 2xx without `count` | `VLLM_NO_COUNT` |
+| `test_vllm_max_tokens_capped_is_cut_off` | chat `finish_reason: "length"` | `CUT_OFF` |
+| `test_vllm_abort_is_stopped` | chat `finish_reason: "abort"` | `STOPPED` (`abort`) |
+| `test_ollama_too_long_400` | chat `ollama_too_long()` | `CONTEXT_REFUSED` "no token counts given" |
+| `test_ollama_llama_server_400_passthrough` | chat 400 `request (140000 tokens) exceeds the available context size (131072 tokens), try increasing it` | `CONTEXT_REFUSED` "140000 prompt tokens, 131072-token context" |
+| `test_ollama_mlx_too_long` | chat 400 `input length (140000 tokens) exceeds the model's maximum context length (131072 tokens)` | as above |
+| `test_ollama_context_error_on_500_is_permanent` | chat 500 with Ollama's text | `CONTEXT_REFUSED`; `attempts == 1` |
+| `test_ollama_capped_output_is_cut_off` | `done_reason: "length"` | `CUT_OFF` |
+| `test_ollama_overrun_detected` | 120000 + 20000 with num_ctx 131072 | `CONTEXT_OVERRUN` |
+| `test_ollama_too_old[0.40.16|0.12.0|garbage|missing]` | `/api/version` | `OLLAMA_TOO_OLD` with `0.40.16`, `0.12.0`, `garbage`, `unknown`; no chat |
+| `test_ollama_new_enough[0.40.17|0.41.0-rc1|1.0.0]` | | done |
+| `test_ollama_asks_for_the_local_model[gpt-oss:120b|gpt-oss|x:local|x:LOCAL]` | | the chat `model` is `gpt-oss:120b:local`, `gpt-oss:local`, `x:local`, `x:LOCAL` |
+| `test_ollama_model_not_found` | chat 404 | `OLLAMA_NO_MODEL` naming the configured model |
+| `test_status_mapping[backend × status]` | the chat answers 302 (Location public), 401, 403, 404 (OpenAI-compatible), 408, 418, 429, 500, 503, or 200 with `not json` | each status's 10.4.3 message. The transient ones are `queued` with `retry_after` honoured for `Retry-After: 120`. The server body (which contains `MARKBODY`) is in no error |
+| `test_completion_over_cap_is_permanent` | `COMPLETION_MAX_BYTES` monkeypatched to 1024 | `TOO_LARGE` |
+| `test_metadata_timeout_is_transient` | `llm_timeout_seconds=0.2`, props held | `SLOW`; the job `queued` |
+
+`tests/test_summarize_base.py` keeps its 37a tests.
+
+#### 10.6.3 Brief: "A base URL that is not loopback or private is refused at settings load." (and P15, P16, the connect-time policy)
+
+In `tests/test_config.py`:
+
+- **`test_llm_base_url_refused`** gains these cases, each with `LLM_URL_NUMERIC_HOST`:
+  `http://2130706433:1`, `http://0x7f000001`, `http://017700000001`, `http://134744072`,
+  `http://0x08080808:11434`, `http://127.1`, `http://ollama.0x1` and `http://123`.
+- **`test_reads_as_number`**:
+  - true for `0`, `123`, `0x`, `0X1f`, `a.123`, `a.0xff.` and `2130706433`;
+  - false for `ollama`, `llm1`, `1password`, `0xg`, `x0x1`, `123.lan` and `a.b`.
+- **`test_is_local_host_name`** gains `2130706433`, `0x7f000001` and `a.123` as false.
+
+In `tests/test_summarize_options.py` (new):
+
+- **`test_llm_options_from_settings[ollama|llama_cpp|vllm]`**: every field, and
+  `context_tokens is None` for the two that ignore it.
+- **`test_llm_options_problems`**:
+  - a missing URL, a missing model, Ollama without a context, and a context of
+    `max_output + 1023`;
+  - each is a `ConfigError` whose `errors` equal the exact texts, in order;
+  - all four at once give four lines;
+  - no input value is in any of them.
+- **`test_ollama_cloud_model_refused[gpt-oss:120b-cloud|gpt-oss:cloud|GPT-OSS:Cloud|ns/m:20b-CLOUD]`**
+  (`CLOUD_MODEL`), and the same names accepted for `vllm`.
+- **`test_ollama_model_suffixes_refused[x:local:local|x:cloud:local]`** (`MODEL_SUFFIXES`).
+- **`test_parse_ollama_source`**, the cases of 10.4.2, plus `registry.example.com:5000/m` →
+  `None`.
+- **`test_ollama_model_ref`**.
+- **`test_options_module_is_light`**: a subprocess `import earmark.summarize.options` loads
+  no `httpx2`, `httpcore2` or `earmark.summarize.http`.
+
+In `tests/test_summarize_http.py` (new). These drive `build_summarizer(settings,
+resolve=StaticResolver(…), network=ScriptedNetwork(…))` through a job, or `LocalNetworkBackend`
+directly. `settings` have `llm_base_url="http://ollama:11434"` (a name, so it is resolved).
+
+- **`test_local_backend_refuses_public_resolution`**: `ollama` → `8.8.8.8`. The error is
+  `LOCAL_REFUSED` with `8.8.8.8`, and `network.connects == []`.
+- **`test_local_backend_refuses_mixed_resolution`**: `10.0.0.5` and `8.8.8.8`.
+- **`test_local_backend_refuses_tailnet_and_link_local[100.64.0.1|169.254.169.254|fe80::1]`**.
+- **`test_local_backend_connects_to_checked_address`**: `10.0.0.5`. `connects == [("10.0.0.5",
+  11434)]`, and the job is done over three scripted raw responses (llama_cpp).
+- **`test_local_backend_tries_the_next_checked_address`**: `[10.0.0.5, 10.0.0.6]`, with the
+  first a `ConnectError`.
+- **`test_local_backend_refuses_public_literal[8.8.8.8|[::ffff:8.8.8.8]]`** (called directly,
+  because settings refuse these): `LOCAL_REFUSED_LITERAL`.
+- **`test_local_backend_numeric_host_forms`**: the real `fetch.system_resolve` and a
+  `ScriptedNetwork`.
+  - `connect_tcp("134744072", 80)` raises `LOCAL_REFUSED` naming `8.8.8.8`.
+  - `connect_tcp("2130706433", 80)` connects to `127.0.0.1`.
+  - Skip when `socket.getaddrinfo("2130706433", 80, flags=socket.AI_NUMERICHOST)` raises (a
+    non-glibc resolver). No DNS query is made.
+- **`test_local_backend_refuses_unix_socket`**: `UNIX`.
+- **`test_resolution_failure_is_transient[gaierror|empty]`**: `UNRESOLVED`, a `TransientError`.
+- **`test_client_ignores_proxy_env`**: `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` point at
+  `http://192.168.1.10:3128`, and the request still reaches the stub.
+- **`test_client_never_follows_redirect`**: 302 to `http://example.com/`. `REDIRECT`, and one
+  request recorded.
+- **`test_api_key_only_in_header`**:
+  - every recorded request has `authorization == "Bearer <key>"`;
+  - the key is in no URL, no body, no log line (caplog at DEBUG) and no `job.error`, also on
+    a 401.
+- **`test_no_key_no_authorization_header`**.
+- **`test_cookies_not_kept`**: `/props` sets a cookie, and the next request has no `cookie`
+  header.
+- **`test_metadata_over_cap_is_permanent`**: a 2 MiB `/props`. `TOO_LARGE` (1 MiB).
+- **`test_error_body_never_copied`**: a 400 and a 500 whose bodies echo `MARKECHO`. Neither
+  message contains it.
+- **`test_request_body_is_utf8_json`**: the chat body bytes are
+  `json.dumps(…, ensure_ascii=False, separators=(",", ":")).encode()` of the expected dict
+  (with `é` and an emoji in the transcript).
+- **`test_build_summarizer_makes_no_request`**: `network.connects == []` after the build, and
+  the one INFO line of 10.4.6 is logged.
+
+In `tests/test_factory.py`:
+
+- **`test_real_summarizer_builds[ollama|llama_cpp|vllm]`** replaces
+  `test_real_summarizer_is_a_config_error_until_step_37b`. With complete settings,
+  `build_backends(…).summarizer.backend == backend`. The suite's socket block proves no
+  connect.
+- **`test_build_summarizer_config_errors`**: through `build_backends` and `build_worker`.
+  - Missing URL, missing model, Ollama without a context, or a cloud model: each a
+    `ConfigError` naming the variable.
+  - `build_worker` creates no data directory.
+  - `none` builds `None`, and `fake` builds a `FakeSummarizer`.
+- **`test_factory_imports_no_summarize_client`** stays as it is.
+
+In `tests/test_api_v1_summaries.py` and `tests/test_cli.py` (P17):
+
+- **`test_create_app_refuses_bad_llm_settings[ollama-no-context|llama_cpp-no-url|vllm-no-model|ollama-cloud]`**:
+  `create_app(settings)` (no store passed) raises `ConfigError` with the exact text, and
+  `tmp_path / "data"` does not exist afterwards.
+- **`test_create_app_accepts_complete_llm_settings`**: no request (`socket.socket.connect`
+  patched to raise).
+- **`test_serve_exits_2_on_llm_config_error`**: `CliRunner` with
+  `EARMARK_LLM_BACKEND=ollama` and no context. The exit code is 2, stderr carries
+  `CONTEXT_REQUIRED`, and `uvicorn.run` (patched to raise `CalledError`) is never reached.
+
+#### 10.6.4 Brief: "No log line carries the transcript, instructions or output; a test feeds marked values through submit, run, fetch and purge and searches the logs."
+
+**`tests/test_leaks.py::test_summary_job_leaks_nothing_on_stub`** is section 6.4's flow, on the
+`llama_cpp` stub, with `max_attempts=1` and `no_dedupe=True`.
+
+- The stub's content is `MARKOUTPUT…`. The second job's chat 400 and the third job's chat 500
+  have bodies that echo `MARKTRANSCRIPT` and `MARKINSTR`.
+- **The same asserts as the fake variant:**
+  - no marker in the log at DEBUG;
+  - none in any `error` (`/v1/jobs`, `/jobs` and `earmark jobs`);
+  - none in any file under the data directory after the purge and the failures, the database,
+    `-wal` and `-shm` included.
+- The API key `sentinel-llm-key-37` is set, and it is in none of these either.
+
+#### 10.6.5 Criteria this revision adds
+
+- **Long generations over a real socket**, in `tests/test_worker.py`.
+  `test_summary_long_generation_keeps_its_lease_on_the_stub` uses `CountingJobStore`,
+  `lease_s=30`, `heartbeat_s=0.01`, and the `llama_cpp` stub with the chat reply held on an
+  event.
+  1. A helper thread waits for `stub.wait_for("POST", "/v1/chat/completions")`.
+  2. It advances the clock 31 s, waits for two more beats, and records `requeue_stale()`.
+  3. Then it sets the event.
+
+  The job is `done`, the stale list is `[[]]`, and the beats are at least 2. 37a's fake
+  variant stays.
+- **`test_summary_read_timeout_is_permanent`** (`tests/test_worker.py`):
+  `llm_timeout_seconds=0.2` with the chat reply held. The job ends `failed` with
+  `attempts == 1` and the `TIMEOUT` message naming `0.2 s`.
+- **The clients conform** (`tests/test_stages.py`): `test_server_summarizers_conform` assigns
+  an `OllamaSummarizer` and an `OpenAICompatSummarizer` to a `Summarizer` variable, which
+  mypy checks, and asserts `backend`, `model` and `max_output_tokens`.
+- **Doctor**, in `tests/test_doctor.py`. The online tests use `Probes(llm_transport=
+  httpx2.MockTransport(handler))`, and each handler records the requests.
+  - `test_llm_configured[ollama|llama_cpp|vllm]`: `ok`, the exact text of 10.4.7.
+  - `test_llm_config_error_fails[...]` replaces `test_llm_real_backend_fails_until_step_37b`:
+    `FAIL` with the `ConfigError` lines, a cloud model included.
+  - `test_llm_context_ignored_warns[llama_cpp|vllm]`.
+  - `test_llm_check_makes_no_request_and_names_no_secret`, updated:
+    - complete `ollama` settings with `llm_api_key=SecretStr("sentinel-llm-key-77")`;
+    - `fetch.NetworkTransport.handle_request` and `socket.socket.connect` are patched to
+      raise;
+    - the sentinel is not in the detail, and the patches were not hit;
+    - the "host not shown" assertion is dropped: the detail now names the host.
+  - `test_llm_online_ollama`: the requests are exactly `GET /api/version`, `POST /api/show`
+    with `model == "example-model:local"`, and `GET /api/ps`. The detail has the version, the
+    training context and the loaded context.
+  - `test_llm_online_ollama_not_loaded`.
+  - `test_llm_online_ollama_too_old_fails`.
+  - `test_llm_online_ollama_missing_or_cloud_model_fails` (show 404).
+  - `test_llm_online_ollama_context_over_training_warns`.
+  - `test_llm_online_ollama_mlx_warns` (`details.format == "safetensors"`).
+  - `test_llm_online_llama_cpp`, and `test_llm_online_llama_cpp_small_context_warns` and
+    `test_llm_online_llama_cpp_slots_warn`.
+  - `test_llm_online_vllm` (with and without `/version`), and
+    `test_llm_online_vllm_model_not_listed_warns`.
+  - `test_llm_online_cap_vs_context_warns`: `llm_max_transcript_chars=1_000_000` against a
+    131072 context.
+  - `test_llm_online_skipped_when_offline_failed`.
+  - `test_llm_online_unreachable_fails`: the handler raises `httpx2.ConnectError`, so
+    `UNREACHABLE`.
+  - `test_llm_online_never_prints_server_text`: every reply carries `MARKSERVER` in fields that
+    are not shown. The detail never contains it.
+  - `test_llm_online_sends_no_prompt`: no request path ends in `/chat`,
+    `/chat/completions`, `input_tokens` or `/tokenize`.
+
+#### 10.6.6 Existing tests that change
+
+- **`tests/test_docs.py`:**
+  - Retire `test_until_step_37b_notes_match_the_factory`. Its condition (the factory refuses
+    the real backends) is false from now on, and the notes are gone.
+  - Add **`test_no_step_37b_notes_left`** in its place: the string `37b` is in none of
+    `README.md`, `docs/deploy.md`, `.env.example`, `CLAUDE.md`, `docs/ARCHITECTURE.md` or any
+    `*.py` under `src/earmark/`. `docs/PLAN.md` and `docs/steps/` keep the history.
+  - `test_deploy_doc_summaries_section` gains `OLLAMA_NO_CLOUD`, `:local`, `doctor --online`
+    and `router mode`.
+  - `test_claude_md_states_summaries_are_local_only` gains `:local`.
+- **`tests/test_factory.py`, `tests/test_doctor.py`:** as above.
+- **`tests/test_config.py`:** as above. The existing `test_llm_base_url_refused` keeps its
+  rule that no input piece is in the message.
+- **Nothing else changes:** `contract/` and its hash test, the mail samples, `compose.yaml`
+  and `tests/test_deploy.py`.
+
+#### 10.6.7 Docs for the implementer
+
+- **`README.md`, "Summaries":**
+  - Delete the "Until step 37b" paragraph.
+  - Replace "step 37b adds a second check at every connect" with "and it is resolved again at
+    every connect, so a name that points at a public address is refused".
+  - Add a sentence: "With Ollama, earmark asks only for a model that runs on the server (it
+    adds `:local` to the name), and refuses a cloud model."
+  - In the backend row, the values become `none` (off: the route answers 503), `ollama`,
+    `llama_cpp`, `vllm` or `fake` (for tests).
+  - The model row adds "For Ollama, never a cloud model."
+- **`docs/deploy.md` section 21:**
+  - **21.1:** delete the "Until step 37b" paragraph.
+  - **21.2:**
+    - remove "(step 37b)" and "from step 37b";
+    - add to Ollama: set `OLLAMA_NO_CLOUD=1`; earmark asks for `<model>:local`, so Ollama
+      never forwards the request to its cloud, and a cloud model name stops earmark at startup;
+    - add to llama-server: run one model per server (not router mode, `--models-dir`), and
+      never with `--tools`, `--agent` or MCP servers;
+    - add to vLLM: earmark counts the prompt with `POST /tokenize` on every job.
+  - **21.5:**
+    - remove "(step 37b)";
+    - add `OLLAMA_NO_CLOUD: "1"` to the route (a) snippet's `environment`;
+    - replace "but it never contacts the model server" with: "It checks the summary settings
+      when it starts and stops, as the worker does, when one is missing or wrong; it never
+      contacts the model server."
+  - **21.6:** the model row adds "For Ollama, never a cloud model". The URL row adds "never a
+    name that reads as a number". The README stays the same table.
+  - **21.8**, the table, in this order:
+
+    | `error` starts with | What to change |
+    |---|---|
+    | `the transcript and instructions do not fit the model's context` | as now |
+    | `the summary was cut off` | as now |
+    | `summaries are not configured on the worker` | as now |
+    | `refusing to send the transcript to <host>` | The name resolves to a public, tailnet or link-local address. Fix the name or `EARMARK_LLM_BASE_URL`. |
+    | `could not resolve the model server` | The name does not resolve from the worker container (a typo, or the server is not on earmark's network). |
+    | `Ollama <version> at <host> is older than 0.40.17` | Upgrade Ollama. |
+    | `model not found on <host> as a local model` | Pull the model, or fix `EARMARK_LLM_MODEL`. A cloud model is refused. |
+    | `could not read the context size from llama-server`, `llama-server at <host> cannot count` | Run one model per server, on llama.cpp v1.1.0 or later. |
+    | `could not count the prompt's tokens at vLLM` | Check `EARMARK_LLM_MODEL` against vLLM's served model name. |
+    | `the model server at <host>` | It is unreachable, refused the request, timed out or answered something earmark cannot read. Check the URL, the model name and the key. |
+
+  - **21.10:** `docker compose run --rm worker doctor --online`. Say what it shows for each
+    server (10.4.7) and that it sends no prompt. Then the real 4-hour transcript and the
+    doubled one, as now.
+  - Every line must read as present tense once 37b ships. No "(step 37b)" remains.
+- **`.env.example`**, the summaries comment:
+
+  ```bash
+  # none turns them off (503). ollama, llama_cpp or vllm: a model server on this machine or
+  # the private network; the URL is its root, such as http://ollama:11434. fake is for tests.
+  ```
+
+  Add `# For ollama, a model Ollama runs itself (a cloud model is refused).` above
+  `# EARMARK_LLM_MODEL=`. The values stay the defaults.
+- **`CLAUDE.md`:**
+  - "The service today": delete "Step 37a builds … only `EARMARK_LLM_BACKEND=fake` runs.".
+  - "Summaries are local only": add "Ollama is asked for `<model>:local`, and a cloud model
+    name is refused at startup; a host that reads as a number is refused at load".
+- The removed-wording and placeholder rules of section "Rules for the implementer" still
+  apply.
+
+### 10.7 Verification
+
+```bash
+export TMPDIR=/home/sandy/.cache/earmark-step37b-verify && mkdir -p "$TMPDIR"
+cd /home/sandy/dev/earmark
+make check
+GITHUB_ACTIONS=true make check
+uv run pytest tests/test_summarize_backends.py tests/test_summarize_http.py \
+  tests/test_summarize_options.py tests/test_summarize_base.py tests/test_api_v1_summaries.py -q
+uv run pytest tests/test_leaks.py tests/test_worker.py tests/test_doctor.py -k "summary or llm" -q
+uv run pytest tests/test_factory.py tests/test_config.py tests/test_docs.py tests/test_cli.py -q
+grep -n "37b" README.md docs/deploy.md .env.example CLAUDE.md docs/ARCHITECTURE.md  # empty
+grep -rn --include='*.py' "37b" src/                                               # empty
+git diff --stat 6ae932b -- contract/ compose.yaml   # empty
+```
+
+**The live smoke** runs outside pytest, on loopback TCP only, with a scratch fake llama-server
+that the verifier writes under `TMPDIR`. Nothing leaves the machine.
+
+```bash
+cd "$TMPDIR" && cat > fake_llama.py <<'EOF'
+import json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+class H(BaseHTTPRequestHandler):
+    def _send(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    def do_GET(self):
+        self._send({"default_generation_settings": {"n_ctx": 32768}, "total_slots": 1})
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path.endswith("/input_tokens"):
+            return self._send({"input_tokens": 40})
+        self._send({"choices": [{"message": {"content": "## Notes\n- smoke\n"},
+                    "finish_reason": "stop"}], "usage": {"prompt_tokens": 40, "completion_tokens": 6}})
+    def log_message(self, *a): pass
+ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+EOF
+python3 -I fake_llama.py 18080 &
+export EARMARK_DATA_DIR="$TMPDIR/data" EARMARK_API_TOKEN=smoke-token-0123456789
+export EARMARK_RESOLVER_BACKEND=fake EARMARK_FETCH_BACKEND=fake EARMARK_YOUTUBE_BACKEND=fake
+export EARMARK_ASR_BACKEND=fake EARMARK_MAIL_BACKEND=fake EARMARK_NOTIFY_BACKEND=fake
+export EARMARK_LLM_BACKEND=llama_cpp EARMARK_LLM_BASE_URL=http://127.0.0.1:18080
+export EARMARK_LLM_MODEL=example-model
+uv --directory /home/sandy/dev/earmark run earmark doctor --online   # llm ok; llm server: context 32768
+uv --directory /home/sandy/dev/earmark run earmark serve &           # 127.0.0.1:8787
+H="Authorization: Bearer $EARMARK_API_TOKEN"
+curl -s -H "$H" -H 'Content-Type: application/json' \
+  -d '{"transcript": "[00:00:00] Alice: hello", "instructions": "Summarise."}' \
+  http://127.0.0.1:8787/v1/summaries                                  # 202
+uv --directory /home/sandy/dev/earmark run earmark worker --once      # job <id> done
+curl -s -H "$H" http://127.0.0.1:8787/v1/jobs/<id>/summary            # text "## Notes\n- smoke\n"
+kill %2
+EARMARK_LLM_BACKEND=ollama uv --directory /home/sandy/dev/earmark run earmark serve
+# exit 2: EARMARK_LLM_CONTEXT_TOKENS: required when EARMARK_LLM_BACKEND=ollama …
+EARMARK_LLM_BASE_URL=http://2130706433:18080 uv --directory /home/sandy/dev/earmark run earmark config
+# exit 2: EARMARK_LLM_BASE_URL: Value error, must not be a host name that reads as a number …
+EARMARK_LLM_BACKEND=ollama EARMARK_LLM_CONTEXT_TOKENS=131072 EARMARK_LLM_MODEL=gpt-oss:120b-cloud \
+  uv --directory /home/sandy/dev/earmark run earmark doctor                # llm FAIL: cloud model
+kill %1; rm -rf "$TMPDIR"
+```
+
+Check the worker's and the server's output for the absence of `hello` and `Summarise.`.
+
+**Not verifiable here:** a real Ollama, llama-server or vLLM, and the GB10, as in section 7.
+The operator's smoke on the Spark is `docs/deploy.md` 21.10:
+
+1. `doctor --online` in the worker container;
+2. one real 4-hour transcript;
+3. the doubled transcript, refused with the context prefix.
+
+**Sandbox rules for the implementer** (as section 1's rules, with this step's names):
+
+- `export TMPDIR=/home/sandy/.cache/earmark-step37b-tmp && mkdir -p "$TMPDIR"` first. Use it
+  for every temporary file, and `rm -rf` it at the end.
+- Do not run any `git stash` command.
+- Install nothing into the repo `.venv`. A scratch venv goes under `TMPDIR`.
+- Never run `pytest -m network`.
+- Run both gates: `make check` and `GITHUB_ACTIONS=true make check`.
+- **Placeholders only.** Hosts at `example.org`, `example.net` or `example.com`. `127.0.0.1`
+  for loopback and `192.168.1.10` for a LAN address. `ollama` and `host.docker.internal` for
+  a model server. `<…>` for a token. Never a real domain, LAN address or token.
+  - The documents keep to the IPv4 literals the doc tests allow (`127.0.0.1`, `0.0.0.0`,
+    `1.1.1.1`, `192.168.1.10`, `192.168.1.0`).
+  - Tests may use `8.8.8.8`, `10.0.0.5`, `10.0.0.6`, `100.64.0.1`, `169.254.169.254` and the
+    numeric forms above.
+- `ruff format --check` covers Python code blocks in Markdown. Keep any ```` ```python ````
+  fence formatted, or use `bash`, `text` or `json`.
+- The removed-wording scan still bans "digest" in `README.md` and `docs/deploy.md` ("hash" is
+  fine).
+- Change only `src/`, `tests/`, `README.md`, `docs/deploy.md`, `.env.example` and `CLAUDE.md`.
+  `docs/ARCHITECTURE.md` only where the code had to differ, and say so.
+
+### 10.8 Deviations
+
+- **P15** (Ollama `:local`, cloud names refused). This goes past the brief's "local only",
+  which checks only the URL. Ollama itself can send the prompt off the machine. The brief's
+  goal ("nothing leaving the Spark") needs this.
+- **P16** (numeric host names refused at load). It tightens P12. It answers the 37a
+  verifier's note.
+- **P17** (`serve` validates the summary settings). This is new. Before, the API accepted
+  jobs that no worker could run. It answers the open question in the task.
+- **P18–P21** (metadata timeouts transient, vLLM `/tokenize` refusals, Ollama's three refusal
+  texts on 400, 413 and 500, the 64 MiB `/tokenize` cap). These refine 5.4 and P11 after the
+  re-check of 10.2.2.
+- **`LlmOptions` moves to a light `summarize/options.py`**, not `build.py` as section 3 said,
+  so the API can import it without the clients.
+- **Doctor `llama_cpp` and `vllm`:** doctor reads `/version` for vLLM, and warns about Ollama's
+  safetensors format and about more than one llama-server slot. These go beyond 6.6's list.
+- **`test_until_step_37b_notes_match_the_factory` is retired** and replaced by
+  `test_no_step_37b_notes_left`. The old test's subject (the interim refusal) no longer
+  exists. The new one keeps the markers from coming back.
+- **The long-generation lease test gains a stub variant.** 37a's fake variant is kept.
+- **`docs/ARCHITECTURE.md`**, edited by this revision:
+  - "Module layout": `summarize/` lists `options.py`, and the `step 37b` markers are cleared.
+  - "Summarizing": the "Built in two steps" note is removed. Added: settings checked at
+    startup (P17), the numeric host rule (P16), "Nothing forwarded by the server" (P15), the
+    vLLM `/tokenize` refusal, the Ollama `:local` request and MLX message, and the
+    transient metadata timeout.
+  - "Doctor": the offline `llm` check and the online `llm server` check.
+  - "Configuration": the `LLM_BASE_URL`/`LLM_MODEL` row.
+  - "Security": the `:local` rule.
+  - "Testing": the stub paragraph, without step markers.
+  - "Known risks" 12: the MLX runner and the `:local` dependency.
+
+### 10.9 Out of scope
+
+- As section 9.
+- A check of `remote_host` per job (10.2.4).
+- Detecting llama-server's `--tools` or MCP from earmark. It is a docs rule.
+- Supporting llama-server's router mode. The docs say one model per server.
+- A `compose.yaml` service for the model server (8.10).
+- Running any real server here. The operator's smoke on the Spark covers it.

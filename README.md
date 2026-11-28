@@ -261,18 +261,15 @@ See [docs/asr.md](docs/asr.md). Used when `EARMARK_ASR_BACKEND=remote`.
 
 `POST /v1/summaries`; see [docs/deploy.md](docs/deploy.md) section 21. Off unless
 `EARMARK_LLM_BACKEND` is set. The model server must be on this machine or its private
-network: the URL is checked when settings load, and step 37b adds a second check at every
-connect.
-
-**Until step 37b, only `none` and `fake` run.** `ollama`, `llama_cpp` and `vllm` stop the
-worker at startup with a configuration error that names step 37b, so do not set them on the
-Spark yet. Step 37b adds the three server clients.
+network: the URL is checked when settings load, and it is resolved again at every connect,
+so a name that points at a public address is refused. With Ollama, earmark asks only for a
+model that runs on the server (it adds `:local` to the name), and refuses a cloud model.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `EARMARK_LLM_BACKEND` | `none` | `none` (off: the route answers 503), `fake`, or (from step 37b) `ollama`, `llama_cpp` or `vllm`. |
+| `EARMARK_LLM_BACKEND` | `none` | `none` (off: the route answers 503), `ollama`, `llama_cpp`, `vllm` or `fake` (for tests). |
 | `EARMARK_LLM_BASE_URL` | unset | The model server's root URL, such as `http://ollama:11434`: a loopback or private address, or a local name. |
-| `EARMARK_LLM_MODEL` | unset | The model name the server serves, such as `gpt-oss:120b`. |
+| `EARMARK_LLM_MODEL` | unset | The model name the server serves, such as `gpt-oss:120b`. For Ollama, never a cloud model. |
 | `EARMARK_LLM_API_KEY` | unset | Bearer key for the model server (secret). |
 | `EARMARK_LLM_CONTEXT_TOKENS` | unset | `ollama` only: the context window earmark asks for (`num_ctx`), such as `131072`. |
 | `EARMARK_LLM_MAX_OUTPUT_TOKENS` | `8192` | The most tokens a summary may have. A summary cut off at the limit fails the job. |

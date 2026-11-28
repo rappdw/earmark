@@ -127,3 +127,38 @@ def test_summarizers_satisfy_the_protocol() -> None:
     # Checked by mypy: the assignment fails the type check unless FakeSummarizer fits.
     fake: Summarizer = FakeSummarizer()
     assert (fake.backend, fake.model, fake.max_output_tokens) == ("fake", "fake-llm", 8192)
+
+
+def test_server_summarizers_conform() -> None:
+    from earmark.config import LlmBackend, Settings
+    from earmark.summarize.build import build_summarizer
+
+    def settings(backend: LlmBackend) -> Settings:
+        return Settings(
+            _env_file=None,
+            llm_backend=backend,
+            llm_base_url="http://ollama:11434",
+            llm_model="example-model",
+            llm_context_tokens=131072,
+        )
+
+    from earmark.summarize.ollama import OllamaSummarizer
+    from earmark.summarize.openai_compat import OpenAICompatSummarizer
+
+    ollama = build_summarizer(settings("ollama"))
+    assert isinstance(ollama, OllamaSummarizer)
+    compat = build_summarizer(settings("vllm"))
+    assert isinstance(compat, OpenAICompatSummarizer)
+    # Checked by mypy: the assignments fail the type check unless both clients fit.
+    first: Summarizer = ollama
+    second: Summarizer = compat
+    assert (first.backend, first.model, first.max_output_tokens) == (
+        "ollama",
+        "example-model",
+        8192,
+    )
+    assert (second.backend, second.model, second.max_output_tokens) == (
+        "vllm",
+        "example-model",
+        8192,
+    )

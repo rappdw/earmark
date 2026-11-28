@@ -23,6 +23,16 @@ from earmark.fetch import USER_AGENT, BlockedAddressError, GuardedFetcher
 from earmark.mail.smtp import DEFAULT_CONTEXT_FACTORY, SmtpMailer, SmtpOptions
 from earmark.notify.ntfy import NtfyAuthError, NtfyClient, NtfyOptions
 from earmark.resolve.itunes import LOOKUP_URL
+from earmark.summarize._parse import clean_version, positive_int
+from earmark.summarize.http import LocalEndpoint, Reply
+from earmark.summarize.ollama import check_version
+from earmark.summarize.openai_compat import LLAMA_NO_CONTEXT
+from earmark.summarize.options import (
+    SERVER_BACKENDS,
+    LlmOptions,
+    ollama_model_ref,
+    parse_ollama_source,
+)
 
 MAX_BODY_BYTES: Final = 64 * 1024
 MAX_LISTED_MODELS: Final = 5
@@ -193,6 +203,12 @@ def run_online(
                 results.append(token)
         else:
             results.append(skipped("ntfy server"))
+    if s.llm_backend in SERVER_BACKENDS:
+        results.append(
+            guarded("llm server", lambda: llm_server(s, probes))
+            if _needs_ok(offline, "llm")
+            else skipped("llm server")
+        )
     if s.api_url is not None:
         results.append(
             guarded("api server", lambda: api_health(s, probes))
@@ -200,6 +216,182 @@ def run_online(
             else skipped("api server")
         )
     return results
+
+
+# -- the model server --------------------------------------------------------------------
+
+LLM_SERVER: Final = "llm server"
+LLAMA_RESERVE_TOKENS: Final = 4096
+CHARS_PER_TOKEN: Final = 4
+SAFETENSORS_WARNING: Final = (
+    "the model is in safetensors format (Ollama's MLX runner), whose limit is the model's own "
+    "context, not num_ctx; a summary that uses more than EARMARK_LLM_CONTEXT_TOKENS fails"
+)
+
+
+def _dict(value: object) -> dict[str, object]:
+    return value if isinstance(value, dict) else {}
+
+
+def _finish(text: str, warnings: Sequence[str]) -> CheckResult:
+    if warnings:
+        return CheckResult(LLM_SERVER, "warn", "; ".join([text, *warnings]))
+    return CheckResult(LLM_SERVER, "ok", text)
+
+
+def _cap_warning(options: LlmOptions, context: int | None) -> list[str]:
+    if context is None:
+        return []
+    chars = options.max_transcript_chars
+    if chars // CHARS_PER_TOKEN + options.max_output_tokens <= context:
+        return []
+    return [
+        f"a transcript at the cap (EARMARK_LLM_MAX_TRANSCRIPT_CHARS, about "
+        f"{chars // CHARS_PER_TOKEN} tokens at {CHARS_PER_TOKEN} characters a token) and "
+        f"EARMARK_LLM_MAX_OUTPUT_TOKENS ({options.max_output_tokens}) may not fit the "
+        f"{context}-token context"
+    ]
+
+
+def _ok_reply(endpoint: LocalEndpoint, reply: Reply) -> Reply:
+    if not 200 <= reply.status < 300:
+        raise endpoint.failure(reply)
+    return reply
+
+
+def llm_server(settings: Settings, probes: Probes) -> CheckResult:
+    """Ask the model server for its version and context. Sends no prompt; never raises an
+    EarmarkError."""
+    options = LlmOptions.from_settings(settings)
+    endpoint = LocalEndpoint(options, transport=probes.llm_transport, timeout_s=probes.timeout_s)
+    try:
+        if options.backend == "ollama":
+            return _ollama_server(options, endpoint)
+        if options.backend == "llama_cpp":
+            return _llama_server(options, endpoint)
+        return _vllm_server(options, endpoint)
+    except EarmarkError as exc:
+        return CheckResult(LLM_SERVER, "fail", exc.message)
+    finally:
+        endpoint.close()
+
+
+def _ollama_server(options: LlmOptions, endpoint: LocalEndpoint) -> CheckResult:
+    host, model = options.host, options.model
+    version_reply = endpoint.get("/api/version")
+    check_version(endpoint, version_reply)
+    version = clean_version(_dict(version_reply.data).get("version"))
+    shown = ollama_model_ref(model)
+    show = endpoint.post("/api/show", {"model": shown})
+    if show.status == 404:
+        return CheckResult(
+            LLM_SERVER,
+            "fail",
+            f"{host} has no local model {model}; pull it with ollama pull {model} "
+            "(a cloud model is refused)",
+        )
+    data = _dict(_ok_reply(endpoint, show).data)
+    info = _dict(data.get("model_info"))
+    details = _dict(data.get("details"))
+    architecture = info.get("general.architecture")
+    training = (
+        positive_int(info.get(f"{architecture}.context_length"))
+        if isinstance(architecture, str)
+        else None
+    ) or positive_int(details.get("context_length"))
+    loaded = _loaded_context(endpoint, model)
+    if loaded is None:
+        state = "load state unknown"
+    elif loaded == 0:
+        state = "not loaded now"
+    else:
+        state = f"loaded with context {loaded}"
+    known = "unknown" if training is None else str(training)
+    text = (
+        f"Ollama {version} at {host}: {model} is a local model, training context {known}, {state}"
+    )
+    warnings: list[str] = []
+    asked = options.context_tokens
+    effective = asked
+    if asked is not None and training is not None and asked > training:
+        warnings.append(
+            f"EARMARK_LLM_CONTEXT_TOKENS ({asked}) is more than the model's training context "
+            f"({training}), so Ollama uses {training}"
+        )
+        effective = training
+    if details.get("format") == "safetensors":
+        warnings.append(SAFETENSORS_WARNING)
+    warnings.extend(_cap_warning(options, effective))
+    return _finish(text, warnings)
+
+
+def _loaded_context(endpoint: LocalEndpoint, model: str) -> int | None:
+    """The loaded context of the model, 0 when it is not loaded, None when unknown."""
+    try:
+        reply = endpoint.get("/api/ps")
+    except EarmarkError:
+        return None
+    if not 200 <= reply.status < 300:
+        return None
+    listed = _dict(reply.data).get("models")
+    if not isinstance(listed, list):
+        return None
+    name = parse_ollama_source(model)[0]
+    wanted = {name}
+    if ":" not in name.rpartition("/")[2]:
+        wanted.add(f"{name}:latest")
+    for entry in listed:
+        item = _dict(entry)
+        if item.get("name") in wanted or item.get("model") in wanted:
+            return positive_int(item.get("context_length"))
+    return 0
+
+
+def _llama_server(options: LlmOptions, endpoint: LocalEndpoint) -> CheckResult:
+    host = options.host
+    data = _dict(_ok_reply(endpoint, endpoint.get("/props")).data)
+    n_ctx = positive_int(_dict(data.get("default_generation_settings")).get("n_ctx"))
+    if n_ctx is None:
+        return CheckResult(LLM_SERVER, "fail", LLAMA_NO_CONTEXT.format(host=host))
+    slots = positive_int(data.get("total_slots"))
+    known = "unknown" if slots is None else str(slots)
+    text = f"llama-server at {host}: context {n_ctx} tokens per slot, {known} slot(s)"
+    warnings: list[str] = []
+    if n_ctx < options.max_output_tokens + LLAMA_RESERVE_TOKENS:
+        warnings.append(
+            f"that leaves less than {LLAMA_RESERVE_TOKENS} tokens for the transcript and "
+            "instructions after EARMARK_LLM_MAX_OUTPUT_TOKENS"
+        )
+    if slots is not None and slots > 1:
+        warnings.append("run it with -np 1, so one request has the whole context")
+    warnings.extend(_cap_warning(options, n_ctx))
+    return _finish(text, warnings)
+
+
+def _vllm_server(options: LlmOptions, endpoint: LocalEndpoint) -> CheckResult:
+    host, model = options.host, options.model
+    version = "version unknown"
+    try:
+        reply = endpoint.get("/version")
+        if 200 <= reply.status < 300:
+            found = clean_version(_dict(reply.data).get("version"))
+            if found != "unknown":
+                version = found
+    except EarmarkError:
+        pass
+    listed = _dict(_ok_reply(endpoint, endpoint.get("/v1/models")).data).get("data")
+    entries = [_dict(e) for e in listed] if isinstance(listed, list) else []
+    ids = [e["id"] for e in entries if isinstance(e.get("id"), str)]
+    mine = next((e for e in entries if e.get("id") == model), None)
+    limit = positive_int(mine.get("max_model_len")) if mine is not None else None
+    known = "unknown" if limit is None else str(limit)
+    text = f"vLLM {version} at {host}: {model}, max_model_len {known}"
+    warnings: list[str] = []
+    if mine is None:
+        shown = ", ".join(collapse(i)[:MAX_MODEL_CHARS] for i in ids[:MAX_LISTED_MODELS])
+        warnings.append(f"{host} does not list model {model} (it lists: {shown})")
+    warnings.extend(_cap_warning(options, limit))
+    return _finish(text, warnings)
 
 
 def api_health(settings: Settings, probes: Probes) -> CheckResult:

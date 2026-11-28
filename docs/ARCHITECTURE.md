@@ -389,12 +389,13 @@ src/earmark/
                        OpenAI-compatible /v1/audio/transcriptions client, step 09),
                        compat.py (known-incompatible extra versions from package
                        metadata, light; step 19)
-  summarize/           base.py (messages, check_result; light, the runner imports it; step 37a),
-                       http.py (LocalNetworkBackend, LocalEndpoint: the local-only client),
-                       openai_compat.py (llama_cpp and vllm), ollama.py (native /api/chat),
-                       build.py (LlmOptions, build_summarizer; imported only by the factory's
-                       builder, so the runner and factory load no httpx2); these four are
-                       step 37b
+  summarize/           base.py (messages, check_result; light, the runner imports it),
+                       options.py (LlmOptions, ollama_model_ref; light, the API checks the
+                       settings with it at startup), http.py (LocalNetworkBackend,
+                       LocalEndpoint: the local-only client), openai_compat.py (llama_cpp
+                       and vllm), ollama.py (native /api/chat), build.py (build_summarizer;
+                       imported only by the factory's builder, so the runner and factory
+                       load no httpx2); step 37
   notify/              ntfy.py (split_topic_url, clean_field, compose, NtfyClient,
                        NtfyNotifier: the `ntfy` Notifier; step 15)
   doctor/              report.py (CheckResult, render, exit code), checks.py (offline checks),
@@ -1080,43 +1081,53 @@ Step 08; exact signatures in `docs/steps/08-transcribe.md`.
 
 ### Summarizing
 
-Step 37; exact rules in `docs/steps/37-v1-summaries.md` sections 4.6, 5.1 and 5.4.
-
-**Built in two steps.** Step 37a builds everything below except the three server clients: the
-summary jobs, the runner path, `check_result`, the `fake` backend and the offline doctor line.
-Until step 37b, `ollama`, `llama_cpp` and `vllm` are a startup `ConfigError` that names step
-37b (`factory._local_summarizer`), and doctor reports the same as a failure. The local-only
-connect policy, the per-server fit checks and the online doctor line are step 37b.
+Step 37; exact rules in `docs/steps/37-v1-summaries.md` sections 4.6, 5.1 and 5.4, as revised
+by its section 10, which wins where the two differ.
 
 - **Backends** (`LLM_BACKEND`): `none` (the default; `POST /v1/summaries` is 503), `ollama`,
   `llama_cpp`, `vllm`, and `fake` for tests. The request is always [system: the
   instructions, user: the transcript], verbatim, non-streaming, with the output capped at
   `LLM_MAX_OUTPUT_TOKENS`.
+- **Settings checked at startup.** For the three real backends, `summarize.options.LlmOptions`
+  requires the URL and the model (and, for `ollama`, `LLM_CONTEXT_TOKENS` of at least the
+  output cap + 1024), and refuses an Ollama cloud model name (a `:cloud` tag, or a tag ending
+  `-cloud`). The worker, `serve` and doctor all run it, so a bad setting stops both services
+  with the same `ConfigError` (exit 2). None of them contacts the server to do so.
 - **Local only.** `LLM_BASE_URL` is the server's root URL. At settings load its host must be a
   loopback or private IP literal (127/8, 10/8, 172.16/12, 192.168/16, `::1`, `fc00::/7`) or a
   local name (`localhost`, a single label such as a compose service, or a name under
-  `.localhost`, `.internal`, `.local`, `.lan`, `.home.arpa`). At every connect
-  `summarize.http.LocalNetworkBackend` resolves the host, refuses unless every address is
-  loopback or private, and connects to the address it checked. No redirects, no proxy
-  variables, cookies cleared, responses capped, the key only in the per-request header.
+  `.localhost`, `.internal`, `.local`, `.lan`, `.home.arpa`). A name whose last label reads as
+  a number (all digits, or `0x` and hex digits, such as `2130706433`) is refused: the system
+  resolver reads it as an IPv4 address. At every connect `summarize.http.LocalNetworkBackend`
+  resolves the host, refuses unless every address is loopback or private, and connects to the
+  address it checked. No redirects, no proxy variables, cookies cleared, responses capped, the
+  key only in the per-request header.
+- **Nothing forwarded by the server.** Ollama forwards a cloud model's request to ollama.com.
+  earmark asks for the model as `<LLM_MODEL>:local` (unless it already ends in `:local`), so
+  Ollama answers 404 instead of forwarding, and the job fails with `model not found`. The docs
+  also say to set `OLLAMA_NO_CLOUD=1`, and not to run llama-server with `--tools`, `--agent`
+  or MCP servers.
 - **No silent truncation**, per server:
   - `llama_cpp`: `GET /props` (the slot's `n_ctx`) and `POST /v1/chat/completions/input_tokens`
     (the exact count `N`) first; `N + max_output > n_ctx` is refused before generating; then
     the chat call; a 400 `exceed_context_size_error` is refused; a 200 must have
     `prompt_tokens >= N - 8` and `prompt + completion <= n_ctx` (no context shift).
   - `vllm`: the same, with `POST /tokenize` (messages, `add_generation_prompt`) giving `N` and
-    `max_model_len`, and its 400 "maximum context length" refused.
+    `max_model_len`, and its 400 "maximum context length" refused, from `/tokenize` too (vLLM
+    0.34.1 caps what `/tokenize` counts at twice `max_model_len`).
   - `ollama`: `GET /api/version` must be 0.40.17 or later (the first release whose
-    `shift: false` refuses a prompt that does not fit); then `POST /api/chat` with
-    `truncate: false`, `shift: false` and `options: {num_ctx: LLM_CONTEXT_TOKENS, num_predict}`;
-    its 400 "the prompt is longer than the context length…" (or llama-server's, passed
-    through) is refused; a 200 must have `prompt_eval_count + eval_count <= num_ctx`.
+    `shift: false` refuses a prompt that does not fit); then `POST /api/chat` for
+    `<model>:local` with `truncate: false`, `shift: false` and
+    `options: {num_ctx: LLM_CONTEXT_TOKENS, num_predict}`; its "the prompt is longer than the
+    context length…" (or llama-server's, passed through, or the MLX runner's "maximum context
+    length") is refused; a 200 must have `prompt_eval_count + eval_count <= num_ctx`.
     Ollama's `/v1/chat/completions` is never used: it cuts the middle out of an over-long
     prompt and says so only in its own log.
   - Every input-fit failure is permanent and its message starts with `the transcript and
     instructions do not fit the model's context`; a finish reason of `length` is `the summary
-    was cut off…`. A read timeout (`LLM_TIMEOUT_SECONDS`) is permanent; unreachable, 408,
-    429 and 5xx are transient.
+    was cut off…`. A read timeout of the generating call (`LLM_TIMEOUT_SECONDS`) is
+    permanent; a read timeout of a counting or version call, unreachable, 408, 429 and 5xx
+    are transient.
 - **Server text is never copied** into a job, a log or a response: a server may echo its
   input. Status codes and the known context-error shapes (integers only) map to earmark's
   own messages.
@@ -1348,6 +1359,10 @@ Step 15; exact checks in `docs/steps/15-notify-doctor.md` sections 5.5–5.7.
     - `FAIL` naming the missing `EARMARK_SMTP_*` settings;
     - otherwise `ok`, with the host, port, security, from domain and timeout.
   - `notify`.
+  - `llm` (step 37): `ok` with `off` for `none`; `warn` for `fake`; for the three servers,
+    built through the `SUMMARIZERS` registry, `FAIL` with the `ConfigError`, otherwise `ok`
+    with the backend, host, model, caps and whether a key is set (`warn` when
+    `EARMARK_LLM_CONTEXT_TOKENS` is set for `llama_cpp` or `vllm`, which ignore it).
   - `client mode` (step 34), last: `ok` with `off` when `EARMARK_API_URL` is unset; `ok` with
     the API's host when it is set and `EARMARK_API_TOKEN` is usable; `FAIL` when it is set
     without a usable token.
@@ -1360,6 +1375,11 @@ Step 15; exact checks in `docs/steps/15-notify-doctor.md` sections 5.5–5.7.
     applies;
   - `GET {ASR_BASE_URL}/models` for the `remote` backend;
   - ntfy `GET /v1/health` and, with a token, `GET /v1/account`;
+  - `llm server` (step 37), for `ollama`, `llama_cpp` and `vllm`, through the summarizer's own
+    local-only client (`Probes.llm_transport` in tests): Ollama's version, the model's training
+    and loaded context (`/api/show`, `/api/ps`); llama-server's `n_ctx` and slots (`/props`);
+    vLLM's `max_model_len` for the model (`/v1/models`). It warns when a transcript at the cap
+    may not fit, and never sends a prompt. `skip` when the `llm` check failed;
   - `smtp` (step 25), for the `smtp` backend: `SmtpMailer.check_login` connects,
     negotiates TLS, logs in and quits. It sends no `MAIL`, `RCPT` or `DATA`, and it reports
     the TLS version. Its timeout is the smaller of 10 s and `EARMARK_SMTP_TIMEOUT_S`.
@@ -1780,7 +1800,7 @@ shared `.env` may hold other tools' keys. `Settings` is frozen.
 | `MAX_UPLOAD_MB` | `1024` | Upload size cap in MiB, for `POST /transcriptions` and `earmark submit FILE` (step 24) |
 | `DEDUPE_WINDOW_S` | `600` | Seconds a `done` job is returned for an identical request (same source, `to` and `instructions`); `0` dedupes active jobs only (step 24) |
 | `LLM_BACKEND` | `none` | Summaries (step 37): `none` (off; `POST /v1/summaries` answers 503), `ollama`, `llama_cpp`, `vllm`, `fake` |
-| `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | unset | The model server's root URL (http(s); host a loopback or private IP literal or a local name, see "Summarizing"; no credentials, path, query or fragment), its model name, and an optional bearer key (secret). URL and model are required for the three real backends |
+| `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | unset | The model server's root URL (http(s); host a loopback or private IP literal or a local name, never a name that reads as a number, see "Summarizing"; no credentials, path, query or fragment), its model name (for `ollama`, never a cloud model), and an optional bearer key (secret). URL and model are required for the three real backends, checked by the worker, `serve` and doctor |
 | `LLM_CONTEXT_TOKENS` | unset | `ollama` only, and required there: the context earmark asks for (`num_ctx`), at least 8192 and at least `LLM_MAX_OUTPUT_TOKENS` + 1024. llama-server and vLLM report their own |
 | `LLM_MAX_OUTPUT_TOKENS` | `8192` | The summary's output cap (256–131072); a summary that reaches it fails |
 | `LLM_TIMEOUT_SECONDS` | `3600` | How long the worker waits for the model's whole answer; a timeout fails the job |
@@ -1981,8 +2001,9 @@ and handles text they wrote.
     mail and no push, on any outcome. The bearer token is its only gate.
 - **Summaries are local only** (step 37). The model server's URL must be loopback, private or a
   local name, checked at settings load and at every connect ("Summarizing"); there is no cloud
-  backend. The transcript and instructions are kept only as the staged input file, while the job
-  is queued or running; the summary until DELETE. No log line or `job.error` carries the
+  backend, and Ollama is asked only for a local model (`<model>:local`, cloud model names
+  refused at startup). The transcript and instructions are kept only as the staged input
+  file, while the job is queued or running; the summary until DELETE. No log line or `job.error` carries the
   transcript, the instructions or the output, and the server's error text is never copied
   (`tests/test_leaks.py` feeds marked values, including a server that echoes its input). The
   model server keeps whatever it keeps in its own logs; `docs/deploy.md` section 21 says so.
@@ -2263,10 +2284,10 @@ request body (to prove streaming), and `tests/asr_stub.py`, a threaded stdlib HT
 on a unix socket reached with `httpx2.HTTPTransport(uds=...)`, which the socket block
 allows. The ntfy client (step 15) is tested with `httpx2.MockTransport` and
 `tests/ntfy_stub.py`, a unix-socket ntfy server with recorded ntfy.sh bodies. The summary
-backends (step 37b) are tested against `tests/llm_stub.py`, a unix-socket server scripted per
+backends (step 37) are tested against `tests/llm_stub.py`, a unix-socket server scripted per
 route with Ollama's, llama-server's and vLLM's answers (their context errors included), and the
 local-only connect policy with `tests/http_helpers`' resolver and network stubs. The summary
-jobs (step 37a) are tested over the fake summarizer, through the real API and worker
+jobs are tested over the fake summarizer and over the stub, through the real API and worker
 (`tests/summary_env.py`). Doctor is
 tested through `doctor.Probes`: injected transports, an injected `GuardedFetcher`, and
 missing extras simulated with `sys.modules` stubs. `tests/legacy_db.py` builds the
@@ -2607,7 +2628,12 @@ Step planners should check these against current documentation instead of assumi
     code as read at v0.40.17–v0.40.19 (`truncate`/`shift` false), gated by a version check; a
     later release could change it, and Ollama has no tokenizer to cross-check. llama-server and
     vLLM are cross-checked by a token count. Ollama silently steps an auto-sized context down to
-    fit memory, which is why earmark always sends `num_ctx`. vLLM v0.34.0 takes all free
+    fit memory, which is why earmark always sends `num_ctx`. A safetensors model runs on
+    Ollama's MLX runner, which limits the prompt by the model's own maximum context rather
+    than `num_ctx` (it still refuses rather than cuts), so earmark's overrun check can refuse a
+    summary that used more than `num_ctx`; doctor warns about that format. Ollama forwards a
+    cloud model to ollama.com unless asked for `:local`, which earmark always does; a future
+    release that changed the `:local` rule would need a new check. vLLM v0.34.0 takes all free
     memory unless `--gpu-memory-utilization` is set, which on the Spark's unified memory
     starves the worker. None of this ran on the Spark here; `docs/deploy.md` section 21 has the
     smoke test.

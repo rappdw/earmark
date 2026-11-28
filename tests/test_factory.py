@@ -375,15 +375,47 @@ def test_summarizer_none_builds_none_and_fake_builds_the_fake(tmp_path: Path) ->
     assert default.summarizer.model == "fake-llm"
 
 
+def _server_settings(tmp_path: Path, backend: str, **overrides: typing.Any) -> Settings:
+    values: dict[str, typing.Any] = {
+        "llm_backend": backend,
+        "llm_base_url": "http://ollama:11434",
+        "llm_model": "example-model",
+        "llm_context_tokens": 131072,
+    }
+    values.update(overrides)
+    return _fake_settings(tmp_path, **values)
+
+
 @pytest.mark.parametrize("backend", ["ollama", "llama_cpp", "vllm"])
-def test_real_summarizer_is_a_config_error_until_step_37b(tmp_path: Path, backend: str) -> None:
-    settings = _fake_settings(tmp_path, llm_backend=backend)
+def test_real_summarizer_builds(tmp_path: Path, backend: str) -> None:
+    # The suite blocks sockets, so building without a failure proves no connection was made.
+    built = factory.build_backends(
+        _server_settings(tmp_path, backend), ArtifactStore(tmp_path / "data")
+    )
+    assert built.summarizer is not None
+    assert built.summarizer.backend == backend
+    assert built.summarizer.model == "example-model"
+    assert built.summarizer.max_output_tokens == 8192
+
+
+@pytest.mark.parametrize(
+    ("backend", "overrides", "variable"),
+    [
+        ("llama_cpp", {"llm_base_url": None}, "EARMARK_LLM_BASE_URL"),
+        ("vllm", {"llm_model": None}, "EARMARK_LLM_MODEL"),
+        ("ollama", {"llm_context_tokens": None}, "EARMARK_LLM_CONTEXT_TOKENS"),
+        ("ollama", {"llm_model": "gpt-oss:120b-cloud"}, "EARMARK_LLM_MODEL"),
+    ],
+    ids=["no-url", "no-model", "no-context", "cloud-model"],
+)
+def test_build_summarizer_config_errors(
+    tmp_path: Path, backend: str, overrides: dict[str, typing.Any], variable: str
+) -> None:
+    settings = _server_settings(tmp_path, backend, **overrides)
     with pytest.raises(ConfigError) as info:
         factory.build_backends(settings, ArtifactStore(tmp_path / "data"))
     [line] = info.value.errors
-    assert line.startswith(f"{env_var('llm_backend')}: ")
-    assert repr(backend) in line
-    assert "step 37b" in line
+    assert line.startswith(f"{variable}: ")
     with pytest.raises(ConfigError):
         factory.build_worker(settings)
     assert not (tmp_path / "data").exists()

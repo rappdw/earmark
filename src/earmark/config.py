@@ -78,12 +78,17 @@ LLM_URL_NOT_LOCAL: Final = (
     ".home.arpa); earmark sends transcripts only to a model server on this machine or its "
     "private network"
 )
+LLM_URL_NUMERIC_HOST: Final = (
+    "must not be a host name that reads as a number, such as 2130706433 or 0x7f000001; "
+    "write the address in dotted form, such as http://127.0.0.1:11434"
+)
 _LOCAL_NETWORKS: Final = tuple(
     ipaddress.ip_network(n)
     for n in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7")
 )
 _DNS_LABEL: Final = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 _LOCAL_SUFFIXES: Final = (".internal", ".local", ".lan", ".home.arpa")
+_NUMBER_LABEL: Final = re.compile(r"[0-9]+|0x[0-9a-f]*")
 LLM_MODEL_PATTERN: Final = re.compile(r"[^\s\x00-\x1f\x7f]{1,200}")
 
 
@@ -139,11 +144,18 @@ def is_local_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return any(address in net for net in _LOCAL_NETWORKS if net.version == address.version)
 
 
+def reads_as_number(name: str) -> bool:
+    """True when the last label (lower-cased, one trailing dot ignored) is all decimal
+    digits, or 0x followed by zero or more hex digits (the URL standard's rule)."""
+    last = name.lower().removesuffix(".").rpartition(".")[2]
+    return _NUMBER_LABEL.fullmatch(last) is not None
+
+
 def is_local_host_name(name: str) -> bool:
     """True for localhost, a name under .localhost, a single label, and names under
     .internal, .local, .lan and .home.arpa; false otherwise (IP literals included)."""
     name = name.lower().removesuffix(".")
-    if not name:
+    if not name or reads_as_number(name):
         return False
     try:
         ipaddress.ip_address(name)
@@ -181,6 +193,8 @@ def check_local_base_url(url: str) -> str:
     try:
         local = is_local_ip(ipaddress.ip_address(hostname))
     except ValueError:
+        if reads_as_number(hostname):
+            raise ValueError(LLM_URL_NUMERIC_HOST) from None
         local = is_local_host_name(hostname)
     if not local:
         raise ValueError(LLM_URL_NOT_LOCAL)

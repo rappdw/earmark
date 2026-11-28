@@ -1102,12 +1102,6 @@ no cloud model, no mail and no push. It is off until `EARMARK_LLM_BACKEND` is se
 the route answers 503. The text a client builds against is
 [contract/api-v1.md](../contract/api-v1.md).
 
-**Until step 37b, only `none` and `fake` run.** `ollama`, `llama_cpp` and `vllm` stop the
-worker at startup with a configuration error that names step 37b, so do not set them on the
-Spark yet. Everything below describes what step 37b adds (the server clients, the checks at
-every job and every connect) and what to prepare for it; the job, route, caps, delete and
-failure behaviour is already there and can be tried with `fake`.
-
 The model server is not part of earmark's `compose.yaml`, and earmark does not start it.
 Install it yourself (21.5). earmark never summarises part of the input: a summary is stored
 only when the server provably read all of it and the model stopped on its own.
@@ -1123,17 +1117,20 @@ sandbox: the flags come from each server's documentation and source, so check th
 the release you install.
 
 - **`ollama`: Ollama 0.40.17 or later.** earmark calls its native `/api/chat` with
-  `truncate: false` and `shift: false`, and (step 37b) checks the version on every job, because older
+  `truncate: false` and `shift: false`, and checks the version on every job, because older
   releases cut the middle out of a long prompt without saying so. Set
   `OLLAMA_NUM_PARALLEL=1`, or Ollama reserves memory for several requests at once. Note
-  `OLLAMA_KEEP_ALIVE`: a loaded model holds its memory until it expires. from step 37b earmark
-  sets `num_ctx` itself, from `EARMARK_LLM_CONTEXT_TOKENS`.
+  `OLLAMA_KEEP_ALIVE`: a loaded model holds its memory until it expires. earmark sets
+  `num_ctx` itself, from `EARMARK_LLM_CONTEXT_TOKENS`. Set `OLLAMA_NO_CLOUD=1` on the server.
+  earmark asks for `<model>:local`, so Ollama never forwards the request to its cloud, and a
+  cloud model name (a `:cloud` tag, or a tag ending in `-cloud`) stops earmark at startup.
 - **`llama_cpp`: llama-server.** Set `-c <context>` explicitly and `-np 1`, never
   `--context-shift`, and choose the reasoning format that suits the model, so thinking
-  arrives apart from the answer.
+  arrives apart from the answer. Run one model per server, not router mode
+  (`--models-dir`), and never with `--tools`, `--agent` or MCP servers.
 - **`vllm`.** Set `--max-model-len`, and an explicit `--gpu-memory-utilization` or
   `--kv-cache-memory-bytes`: without one, vLLM can take the memory Whisper needs. Use the
-  model's reasoning parser.
+  model's reasoning parser. earmark counts the prompt with `POST /tokenize` on every job.
 
 ### 21.3 The context a 4-hour meeting needs
 
@@ -1187,7 +1184,7 @@ The worker runs in a container on a bridge network, so a server on the Spark's h
 bound to `127.0.0.1` is not reachable from it. The base URL must name a loopback or private
 address or a local name: a single-label name such as `ollama`, `localhost`, or a name under
 `.internal`, `.local`, `.lan` or `.home.arpa`. earmark checks this when settings load, and
-resolves the name again at every connect (step 37b), so a name that points at a public address is
+resolves the name again at every connect, so a name that points at a public address is
 refused. So are a tailnet address (the carrier-grade NAT range), a link-local address and any
 public address.
 
@@ -1204,6 +1201,7 @@ services:
     environment:
       OLLAMA_NUM_PARALLEL: "1"
       OLLAMA_KEEP_ALIVE: 10m
+      OLLAMA_NO_CLOUD: "1"
     volumes:
       - ollama-models:/root/.ollama
 
@@ -1237,15 +1235,17 @@ cannot be reached this way.
 
 Neither route was run in this repository's sandbox. Whether Ollama's image uses the Spark's
 GPU is for your first run to show. The API container reads the same `.env`, so it sees
-`EARMARK_LLM_BACKEND` and the transcript cap, but it never contacts the model server.
+`EARMARK_LLM_BACKEND` and the transcript cap. It checks the summary settings when it starts
+and stops, as the worker does, when one is missing or wrong; it never contacts the model
+server.
 
 ### 21.6 The settings
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `EARMARK_LLM_BACKEND` | `none` | `none` (off), `ollama`, `llama_cpp`, `vllm` or `fake` (for tests). |
-| `EARMARK_LLM_BASE_URL` | unset | The server's root URL, with no path. |
-| `EARMARK_LLM_MODEL` | unset | The model name the server serves. |
+| `EARMARK_LLM_BASE_URL` | unset | The server's root URL, with no path, and never a name that reads as a number. |
+| `EARMARK_LLM_MODEL` | unset | The model name the server serves. For Ollama, never a cloud model. |
 | `EARMARK_LLM_API_KEY` | unset | Sent as a bearer key, if the server asks for one (secret). |
 | `EARMARK_LLM_CONTEXT_TOKENS` | unset | `ollama` only: `num_ctx`, at least 8192. |
 | `EARMARK_LLM_MAX_OUTPUT_TOKENS` | `8192` | The most a summary may have; a summary cut off here fails. |
@@ -1286,7 +1286,13 @@ transcript, the instructions or the output.
 | `the transcript and instructions do not fit the model's context` | Send less text, or raise the server's context (and `EARMARK_LLM_CONTEXT_TOKENS` for Ollama). |
 | `the summary was cut off` | The model hit `EARMARK_LLM_MAX_OUTPUT_TOKENS` or the end of its context. Raise the limit, or ask for a shorter summary. |
 | `summaries are not configured on the worker` | `EARMARK_LLM_BACKEND` is `none` on the worker. |
-| `the model server at <host>` | The server is unreachable, refused the request or answered something earmark cannot read; check the URL, the model name and the key. |
+| `refusing to send the transcript to <host>` | The name resolves to a public, tailnet or link-local address. Fix the name or `EARMARK_LLM_BASE_URL`. |
+| `could not resolve the model server` | The name does not resolve from the worker container (a typo, or the server is not on earmark's network). |
+| `Ollama <version> at <host> is older than 0.40.17` | Upgrade Ollama. |
+| `model not found on <host> as a local model` | Pull the model, or fix `EARMARK_LLM_MODEL`. A cloud model is refused. |
+| `could not read the context size from llama-server`, `llama-server at <host> cannot count` | Run one model per server, on llama.cpp v1.1.0 or later. |
+| `could not count the prompt's tokens at vLLM` | Check `EARMARK_LLM_MODEL` against vLLM's served model name. |
+| `the model server at <host>` | It is unreachable, refused the request, timed out or answered something earmark cannot read. Check the URL, the model name and the key. |
 
 ### 21.9 What DELETE removes
 
@@ -1299,6 +1305,16 @@ outside earmark's reach.
 ### 21.10 Checking it
 
 `docker compose run --rm worker doctor` reports the summary settings: off, fake, or the
-server type. Then send one real 4-hour transcript, fetch its summary, and send the same text
-twice in one request to see it refused with `the transcript and instructions do not fit the
-model's context`. Watch the server's memory while Whisper has a file.
+server type, its URL, the model and the limits. Then run
+`docker compose run --rm worker doctor --online`, which asks the model server what it is and
+adds an `llm server` line, and sends no prompt:
+
+- **Ollama:** its version, whether the model is a local one, the model's training context and
+  the context it is loaded with now.
+- **llama-server:** the context per slot and the number of slots.
+- **vLLM:** its version and the model's `max_model_len`.
+
+It warns when a transcript at the cap may not fit that context. Then send one real 4-hour
+transcript, fetch its summary, and send the same text twice in one request to see it refused
+with `the transcript and instructions do not fit the model's context`. Watch the server's
+memory while Whisper has a file.

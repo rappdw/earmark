@@ -153,6 +153,9 @@ def serve_command() -> None:
     except ApiTokenError as exc:
         typer.echo(f"earmark serve: {exc}", err=True)
         raise typer.Exit(code=2) from None
+    except ConfigError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from None
     except (DatabaseSetupError, sqlite3.Error, OSError) as exc:
         typer.echo(f"earmark serve: cannot open the job store: {exc}", err=True)
         raise typer.Exit(code=1) from None

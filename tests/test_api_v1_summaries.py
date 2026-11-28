@@ -8,7 +8,10 @@ from typing import Any
 import httpx2
 import pytest
 
+from earmark.api.app import create_app
+from earmark.config import ConfigError, Settings
 from earmark.errors import PermanentError, TransientError
+from earmark.summarize import options as opts
 from earmark.v1_jobs import (
     NOT_A_SUMMARY,
     NOT_A_TRANSCRIPTION,
@@ -22,6 +25,14 @@ from earmark.v1_jobs import (
     TRANSCRIPT_TOO_LONG,
 )
 from tests.asgi_helpers import call_asgi
+from tests.llm_stub import (
+    CHAT,
+    LLAMA_COUNT,
+    LlmStub,
+    chat_completion,
+    ollama_chat,
+    script_for,
+)
 from tests.summary_env import INSTRUCTIONS, TRANSCRIPT, SummaryEnv, summary_env, summary_fakes
 from tests.v1_env import AUTH, CalledError
 
@@ -144,6 +155,149 @@ def test_summary_written_with_private_modes(tmp_path: Path) -> None:
         directory = v1.data_dir / "summaries" / job_id
         assert directory.stat().st_mode & 0o777 == 0o700
         assert (directory / "summary.json").stat().st_mode & 0o777 == 0o600
+
+
+# -- end to end over a model server on a unix socket ---------------------------------------
+
+
+@pytest.mark.parametrize("backend", ["llama_cpp", "vllm", "ollama"])
+def test_summary_end_to_end_on_stub(tmp_path: Path, backend: str) -> None:
+    transcript = "  [00:00:00] **Alice:** Hello \u2028 world\r\n  "
+    instructions = "\tSummarise.  \n"
+    with (
+        LlmStub(script_for(backend, content=TRICKY, prompt=1234, completion=56)) as stub,
+        summary_env(tmp_path, backend=backend, stub=stub) as v1,
+    ):
+        job_id = v1.submit_summary(transcript=transcript, instructions=instructions)
+        assert v1.run().id == job_id
+        shown = _status(v1, job_id)
+        assert (shown["kind"], shown["status"], shown["stage"]) == ("summary", "done", "summarize")
+        body = v1.summary(job_id).json()
+        assert body == {"job_id": job_id, "model": "example-model", "text": TRICKY, "warnings": []}
+        messages = [
+            {"role": "system", "content": instructions},
+            {"role": "user", "content": transcript},
+        ]
+        chat_path = "/api/chat" if backend == "ollama" else CHAT
+        sent = stub.calls("POST", chat_path)[0].json()
+        assert sent["messages"] == messages
+        if backend == "ollama":
+            assert sent["model"] == "example-model:local"
+            assert sent["truncate"] is False
+            assert sent["shift"] is False
+            assert sent["options"] == {"num_ctx": 131072, "num_predict": 8192}
+            assert sent["stream"] is False
+        else:
+            assert sent["model"] == "example-model"
+            assert sent["max_tokens"] == 8192
+            assert sent["stream"] is False
+        order = {
+            "llama_cpp": [("GET", "/props"), ("POST", LLAMA_COUNT), ("POST", CHAT)],
+            "vllm": [("POST", "/tokenize"), ("POST", CHAT)],
+            "ollama": [("GET", "/api/version"), ("POST", "/api/chat")],
+        }[backend]
+        assert [(r.method, r.path) for r in stub.requests] == order
+        assert stub.unscripted == []
+        # the mailer and the notifier are ForbiddenMailer and ForbiddenNotifier
+        assert not (v1.data_dir / "outbox").exists()
+        record = json.loads((v1.data_dir / "summaries" / job_id / "summary.json").read_text())
+        assert record["backend"] == backend
+        assert (record["prompt_tokens"], record["completion_tokens"]) == (1234, 56)
+
+
+@pytest.mark.parametrize("backend", ["llama_cpp", "ollama"])
+def test_thinking_is_never_stored(tmp_path: Path, backend: str) -> None:
+    script = script_for(backend, content="the answer")
+    if backend == "ollama":
+        script[("POST", "/api/chat")] = [ollama_chat("the answer", thinking="MARKTHINK")]
+    else:
+        script[("POST", CHAT)] = [chat_completion("the answer", reasoning="MARKTHINK")]
+    with LlmStub(script) as stub, summary_env(tmp_path, backend=backend, stub=stub) as v1:
+        job_id = v1.submit_summary()
+        assert v1.run().status == "done"
+        assert v1.summary(job_id).json()["text"] == "the answer"
+        assert "MARKTHINK" not in v1.summary(job_id).text
+        for name in v1.files():
+            assert b"MARKTHINK" not in (v1.data_dir / name).read_bytes(), name
+
+
+def test_summary_handler_makes_no_outbound_request_with_a_server_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from earmark import fetch
+
+    hits: list[str] = []
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        hits.append("called")
+        raise CalledError("an outbound request was attempted")
+
+    with LlmStub(script_for("llama_cpp", content="x")) as stub:
+        monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", refuse)
+        monkeypatch.setattr(fetch.NetworkTransport, "handle_request", refuse)
+        monkeypatch.setattr(socket.socket, "connect", refuse)
+        with summary_env(
+            tmp_path,
+            backend="llama_cpp",
+            settings_overrides={"llm_max_transcript_chars": 1000},
+        ) as v1:
+            assert v1.post_summary(transcript="x" * 1001).status_code == 422
+            assert v1.post_summary().status_code == 202
+        assert hits == []
+        assert stub.requests == []
+
+
+# -- the API checks the summary settings at startup (P17) ----------------------------------
+
+
+def _app_settings(tmp_path: Path, **overrides: Any) -> Settings:
+    values: dict[str, Any] = {
+        "api_token": "v1-test-token-9d2c",
+        "data_dir": tmp_path / "data",
+        "llm_backend": "ollama",
+        "llm_base_url": "http://ollama:11434",
+        "llm_model": "example-model",
+        "llm_context_tokens": 131072,
+    }
+    values.update(overrides)
+    return Settings(_env_file=None, **values)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"llm_context_tokens": None}, opts.CONTEXT_REQUIRED),
+        (
+            {"llm_backend": "llama_cpp", "llm_base_url": None},
+            opts.URL_REQUIRED.format(backend="llama_cpp"),
+        ),
+        (
+            {"llm_backend": "vllm", "llm_model": None},
+            opts.MODEL_REQUIRED.format(backend="vllm"),
+        ),
+        ({"llm_model": "gpt-oss:120b-cloud"}, opts.CLOUD_MODEL),
+    ],
+    ids=["ollama-no-context", "llama_cpp-no-url", "vllm-no-model", "ollama-cloud"],
+)
+def test_create_app_refuses_bad_llm_settings(
+    tmp_path: Path, overrides: dict[str, Any], expected: str
+) -> None:
+    with pytest.raises(ConfigError) as caught:
+        create_app(_app_settings(tmp_path, **overrides))
+    assert caught.value.errors == [expected]
+    assert not (tmp_path / "data").exists()
+
+
+@pytest.mark.parametrize("backend", ["ollama", "llama_cpp", "vllm"])
+def test_create_app_accepts_complete_llm_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise CalledError("a request was made while the API started")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    create_app(_app_settings(tmp_path, llm_backend=backend))
+    assert (tmp_path / "data").exists()
 
 
 # -- caps and the handler ------------------------------------------------------------------

@@ -412,6 +412,7 @@ class OfflineChecks:
 
     def llm(self) -> CheckResult:
         from earmark.pipeline.factory import SUMMARIZERS
+        from earmark.summarize.options import LlmOptions
 
         s = self.settings
         if s.llm_backend == "none":
@@ -423,7 +424,24 @@ class OfflineChecks:
         except ConfigError as exc:
             return CheckResult("llm", "fail", config_text(exc))
         close_quietly(built)
-        return CheckResult("llm", "ok", f"{s.llm_backend} summarizer")
+        options = LlmOptions.from_settings(s)
+        detail = f"{options.backend} at {options.host}, model {options.model}"
+        if options.backend == "ollama":
+            detail += f", num_ctx {options.context_tokens}"
+        key = "API key set" if options.api_key is not None else "no API key"
+        detail += (
+            f", output up to {options.max_output_tokens} tokens, transcript up to "
+            f"{options.max_transcript_chars} characters, timeout {options.timeout_s:g} s, {key}"
+        )
+        if options.backend != "ollama" and s.llm_context_tokens is not None:
+            server = "llama-server" if options.backend == "llama_cpp" else "vLLM"
+            return CheckResult(
+                "llm",
+                "warn",
+                f"{detail}; EARMARK_LLM_CONTEXT_TOKENS is ignored: {server} reports its own "
+                "context",
+            )
+        return CheckResult("llm", "ok", detail)
 
     def notify(self) -> CheckResult:
         from earmark.notify.ntfy import NtfyOptions

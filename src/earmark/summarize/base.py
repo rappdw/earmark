@@ -38,11 +38,6 @@ NOT_CONFIGURED: Final = "summaries are not configured on the worker (EARMARK_LLM
 INPUT_MISSING: Final = "the summary's input is missing; send it again"
 INPUT_CHANGED: Final = "the summary's input changed after it was received"
 INPUT_UNREADABLE: Final = "the summary's input is unreadable; send it again"
-# Until step 37b builds the clients, a real server type is a configuration error.
-NOT_BUILT_YET: Final = (
-    "backend {backend!r} is a model server client that step 37b adds; it is not built yet "
-    "(use fake, or none to turn summaries off)"
-)
 
 MIN_OLLAMA_VERSION: Final = (0, 40, 17)
 _VERSION: Final = re.compile(r"(\d+)\.(\d+)\.(\d+)")
