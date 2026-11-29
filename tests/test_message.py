@@ -3,6 +3,7 @@
 import base64
 import email
 import email.policy
+import email.utils
 import hashlib
 import re
 from datetime import UTC, datetime
@@ -46,6 +47,7 @@ def _compose(
     *,
     boundary: str | None = None,
     cap: int = DEFAULT_MAX_ATTACHMENT_BYTES,
+    sender_name: str | None = None,
 ) -> OutgoingMail:
     job = job or make_delivery_job()
     episode = episode or make_episode(feed_guid="g1")
@@ -55,6 +57,7 @@ def _compose(
         make_transcript_with(SEGMENTS, episode=episode),
         first_shared_at=T0,
         sender=SENDER,
+        sender_name=sender_name,
         date=NOW,
         max_attachment_bytes=cap,
         boundary=boundary,
@@ -289,3 +292,42 @@ def test_audio_jobs_compose_too() -> None:
     parsed = parse_mail(_compose(job, episode).data)
     assert parsed.note_name == "2026-01-01-clip.md"
     assert_note_hash_verifies(parsed.note)
+
+
+def test_from_header_with_display_name() -> None:
+    plain = _compose()
+    named = _compose(sender_name="earmark")
+    parsed = parse_mail(named.data)
+    assert [name for name, _ in parsed.message.items()] == EXPECTED_HEADERS
+    assert b"From: earmark <earmark@example.org>\r\n" in named.data
+    assert named.sender == SENDER  # the envelope sender is the bare address
+    assert named.message_id == plain.message_id
+    # Only the From line differs.
+    assert named.data.replace(
+        b"From: earmark <earmark@example.org>", b"From: earmark@example.org"
+    ) == (plain.data)
+
+
+def test_hostile_display_name_yields_one_address() -> None:
+    name = 'Earmark, "the" <evil@example.net>'
+    mail = _compose(sender_name=name)
+    message = email.message_from_bytes(mail.data, policy=email.policy.default)
+    addresses = message["From"].addresses
+    assert len(addresses) == 1
+    assert addresses[0].addr_spec == SENDER
+    assert len(email.utils.getaddresses([str(message["From"])])) == 1
+
+
+def test_non_ascii_display_name_is_encoded() -> None:
+    mail = _compose(sender_name="Érmark ünï")
+    header = mail.data.split(b"\r\nTo:")[0]
+    assert header.isascii()
+    assert b"=?utf-8?" in header
+    message = email.message_from_bytes(mail.data, policy=email.policy.default)
+    assert message["From"].addresses[0].display_name == "Érmark ünï"
+    assert message["From"].addresses[0].addr_spec == SENDER
+
+
+def test_no_name_is_todays_header() -> None:
+    assert b"From: earmark@example.org\r\n" in _compose().data
+    assert _compose(sender_name=None).data == _compose().data

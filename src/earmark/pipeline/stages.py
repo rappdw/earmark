@@ -117,7 +117,12 @@ class OutgoingMail:
 class Mailer(Protocol):
     @property
     def sender(self) -> str:
-        """The From address. The smtp backend's is EARMARK_SMTP_FROM."""
+        """The From address. The smtp backend's is EARMARK_SMTP_FROM, or the mail file's."""
+        ...
+
+    @property
+    def sender_name(self) -> str | None:
+        """The From display name, or None."""
         ...
 
     def send(self, mail: OutgoingMail, /) -> None:

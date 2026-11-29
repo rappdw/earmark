@@ -280,17 +280,23 @@ model that runs on the server (it adds `:local` to the name), and refuses a clou
 
 The transcript note and the instructions go to the request's destination as two Markdown
 attachments. Used when `EARMARK_MAIL_BACKEND=smtp`, which needs the host, the sender, the
-username and the password. TLS is always verified and the server must offer a login; there is
-no plaintext mode.
+username and the password, or with `EARMARK_SMTP_AUTH=xoauth2` a mail file and an account in
+it (the six settings marked "`password` only" below are then refused). TLS is always verified and the
+server must offer a login; there is no plaintext mode. The OAuth client secret is read from the
+file the mail file names, never from the environment: see
+[docs/deploy.md section 8.8](docs/deploy.md#88-sign-in-with-oauth-xoauth2).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `EARMARK_SMTP_HOST` | unset | The submission server's host name. Required for `smtp`. |
-| `EARMARK_SMTP_PORT` | unset | Unset means 587 for `starttls` and 465 for `tls`. |
-| `EARMARK_SMTP_SECURITY` | `starttls` | `starttls` (the server must offer it) or `tls` (implicit TLS). |
-| `EARMARK_SMTP_USERNAME` | unset | The login name. Required for `smtp`. |
-| `EARMARK_SMTP_PASSWORD` | unset | The login password, printable ASCII (secret). Required for `smtp`. |
-| `EARMARK_SMTP_FROM` | unset | The sender address. Its domain is also the EHLO name and the `Message-ID` domain. Required for `smtp`. |
+| `EARMARK_SMTP_AUTH` | `password` | `password` (the `EARMARK_SMTP_*` login below) or `xoauth2` (the OAuth account in `EARMARK_MAIL_CONFIG`). |
+| `EARMARK_MAIL_CONFIG` | unset | `xoauth2` only: the absolute path of the mail file (`mail.json`). Refused with `password`. |
+| `EARMARK_MAIL_ACCOUNT` | unset | `xoauth2` only: the account's key in the mail file. Refused with `password`. |
+| `EARMARK_SMTP_HOST` | unset | The submission server's host name. Required for `smtp`. (`password` only.) |
+| `EARMARK_SMTP_PORT` | unset | Unset means 587 for `starttls` and 465 for `tls`. (`password` only.) |
+| `EARMARK_SMTP_SECURITY` | `starttls` | `starttls` (the server must offer it) or `tls` (implicit TLS). (`password` only.) |
+| `EARMARK_SMTP_USERNAME` | unset | The login name. Required for `smtp`. (`password` only.) |
+| `EARMARK_SMTP_PASSWORD` | unset | The login password, printable ASCII (secret). Required for `smtp`. (`password` only.) |
+| `EARMARK_SMTP_FROM` | unset | The sender address. Its domain is also the EHLO name and the `Message-ID` domain. Required for `smtp`. (`password` only.) |
 | `EARMARK_SMTP_TIMEOUT_S` | `60.0` | The whole SMTP session must finish within this many seconds (at most 90). |
 | `EARMARK_MAX_ATTACHMENT_MB` | `10` | The transcript and the instructions together may not exceed this (MiB). Nothing is truncated or split. |
 

@@ -24,8 +24,9 @@ from earmark.notify.ntfy import NtfyClient, NtfyNotifier, NtfyOptions
 from tests.factories import new_podcast_job, new_upload_job, new_url_job, new_youtube_job
 from tests.http_helpers import mock_fetcher
 from tests.ntfy_stub import PUBLISHED, TOPIC_URL, json_reply
+from tests.oauth_stub import TokenReply, TokenStub, token_json, token_stub_factory
 from tests.pipeline_env import CANON, PipelineEnv, make_env
-from tests.smtp_stub import SmtpStub, stub_factory, trusted_test_context
+from tests.smtp_stub import REPLY_SENTINEL, SmtpStub, stub_factory, trusted_test_context
 
 pytestmark = pytest.mark.usefixtures("restore_root_logging", "restore_library_loggers")
 
@@ -368,6 +369,149 @@ def test_smtp_password_never_leaks(
         assert SMTP_PASSWORD not in text
         assert "efgh" not in text
     assert "smtp session failed" in log_stream.getvalue()  # the DEBUG log captured the run
+
+
+# -- the OAuth client secret, the access token and the initial response (step 38) ------------
+
+CLIENT_SECRET = "CLIENT-SECRET-SENTINEL-2b7e"
+ACCESS_TOKENS = ("ACCESS-TOKEN-SENTINEL-9c41", "ACCESS-TOKEN-SENTINEL-77aa")
+make_token_stub = pytest.fixture(token_stub_factory)
+
+
+def test_xoauth2_secrets_never_leak(
+    tmp_path: Path,
+    log_stream: io.StringIO,
+    make_stub: Callable[..., SmtpStub],
+    make_token_stub: Callable[..., TokenStub],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    from pydantic import SecretStr as Secret
+    from typer.testing import CliRunner
+
+    from earmark.cli import app
+    from earmark.doctor import Probes, run_doctor
+    from earmark.mail.oauth import xoauth2_initial_response
+    from earmark.mail.smtp import SmtpMailer, SmtpOptions
+    from tests.mail_file_helpers import ADDRESS, xoauth2_settings
+
+    files = tmp_path / "files"
+    files.mkdir()
+    settings = xoauth2_settings(
+        files,
+        secret=CLIENT_SECRET.encode() + b"\n",
+        data_dir=tmp_path / "data",
+        api_token=Secret(TOKEN),
+        allowed_recipients=(OTHER_TO,),
+        resolver_backend="fake",
+        fetch_backend="fake",
+        youtube_backend="fake",
+        asr_backend="fake",
+        notify_backend="fake",
+    )
+    smtp = make_stub(auth_mechanisms="XOAUTH2", accept_tokens=frozenset())  # refuses and echoes
+    ok_tokens = make_token_stub(
+        *(
+            TokenReply(body=token_json(t, echo=f"{CLIENT_SECRET} {REPLY_SENTINEL}"))
+            for t in ACCESS_TOKENS
+        )
+    )
+    bad_tokens = make_token_stub(
+        TokenReply(
+            status=400, body=json.dumps({"error": f"{CLIENT_SECRET} {REPLY_SENTINEL}"}).encode()
+        )
+    )
+
+    def mailer(tokens: TokenStub) -> SmtpMailer:
+        return SmtpMailer(
+            SmtpOptions.from_settings(settings),
+            socket_factory=smtp.socket_factory,
+            context_factory=trusted_test_context,
+            token_socket_factory=tokens.socket_factory,
+        )
+
+    # (1) every token refused: fails permanently after the one retry.
+    fakes = make_fake_backends(tmp_path / "data")
+    env = make_env(
+        tmp_path, fakes=fakes, backends=replace(fakes.backends(), mailer=mailer(ok_tokens))
+    )
+    env.jobs.enqueue(new_podcast_job(CANON, to=OTHER_TO))
+    refused = env.worker.run_once()
+    assert refused is not None
+    assert (refused.status, refused.error is not None) == ("failed", True)
+    assert refused.error is not None
+    assert "EARMARK_MAIL_CONFIG" in refused.error
+
+    # (2) the token endpoint answers 400.
+    two = tmp_path / "two"
+    two.mkdir()
+    fakes2 = make_fake_backends(two / "data")
+    env2 = make_env(
+        two, fakes=fakes2, backends=replace(fakes2.backends(), mailer=mailer(bad_tokens))
+    )
+    env2.jobs.enqueue(new_podcast_job(CANON, to=OTHER_TO))
+    bad = env2.worker.run_once()
+    assert bad is not None
+    assert (bad.status, bad.error is not None) == ("failed", True)
+    assert bad.error is not None
+    assert "EARMARK_MAIL_CONFIG" in bad.error
+
+    # (3) doctor, offline and online.
+    probes = Probes(
+        smtp_socket_factory=smtp.socket_factory,
+        smtp_context_factory=trusted_test_context,
+        oauth_socket_factory=ok_tokens.socket_factory,
+        timeout_s=5.0,
+    )
+    doctor = [
+        r.detail
+        for online in (False, True)
+        for r in run_doctor(settings, online=online, probes=probes)
+    ]
+
+    # (4) `earmark config` with the xoauth2 environment.
+    monkeypatch.setenv("EARMARK_SMTP_AUTH", "xoauth2")
+    monkeypatch.setenv("EARMARK_MAIL_CONFIG", str(files / "mail.json"))
+    monkeypatch.setenv("EARMARK_MAIL_ACCOUNT", "earmark")
+    monkeypatch.setenv("EARMARK_DATA_DIR", str(tmp_path / "data"))
+    config = CliRunner().invoke(app, ["config"])
+    assert config.exit_code == 0
+
+    # (5) the pushes.
+    pushes = [repr(call.job) for call in (*fakes.notifier.calls, *fakes2.notifier.calls)]
+
+    marks = [CLIENT_SECRET, *ACCESS_TOKENS, REPLY_SENTINEL]
+    marks += [
+        xoauth2_initial_response(ADDRESS, Secret(t)).get_secret_value() for t in ACCESS_TOKENS
+    ]
+    marks.append(base64.b64encode(f"client-0f9a:{CLIENT_SECRET}".encode()).decode())
+    haystacks = [
+        log_stream.getvalue(),
+        refused.error,
+        bad.error,
+        repr(refused),
+        repr(bad),
+        config.output,
+        *doctor,
+        *pushes,
+    ]
+    for text in haystacks:
+        for mark in marks:
+            assert mark not in text, mark
+
+    # The test is not vacuous: the stubs did receive every value.
+    assert {t for _, t, _ in smtp.xoauth2} >= set(ACCESS_TOKENS)
+    assert smtp.xoauth2_raw
+    assert any(
+        CLIENT_SECRET in base64.b64decode(r.headers["authorization"].split()[1]).decode()
+        for r in ok_tokens.requests
+    )
+    assert (
+        "smtp session failed" in log_stream.getvalue()
+        or "refused the XOAUTH2" in log_stream.getvalue()
+    )
+    assert "EARMARK_MAIL_CONFIG" in config.output
 
 
 def _transcript_env(tmp_path: Path) -> PipelineEnv:

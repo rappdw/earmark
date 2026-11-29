@@ -31,6 +31,7 @@ class Probes:
     installed: Lookup = installed  # package metadata, for the asr libraries check
     smtp_socket_factory: "SocketFactory | None" = None  # the SMTP login check's socket
     smtp_context_factory: "ContextFactory | None" = None  # and its TLS context
+    oauth_socket_factory: "SocketFactory | None" = None  # the XOAUTH2 token request's socket
     llm_transport: httpx2.BaseTransport | None = None  # the model server, in tests
 
 

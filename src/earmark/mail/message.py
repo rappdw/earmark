@@ -7,6 +7,7 @@ that carries third-party text, and it is cleaned and has any RFC 2047 encoded wo
 import email.policy
 import email.utils
 from datetime import UTC, datetime
+from email.headerregistry import Address
 from email.message import EmailMessage
 from typing import Final
 
@@ -67,6 +68,7 @@ def compose_mail(
     *,
     first_shared_at: datetime,
     sender: str,
+    sender_name: str | None = None,
     date: datetime,
     max_attachment_bytes: int,
     boundary: str | None = None,
@@ -86,7 +88,10 @@ def compose_mail(
         )
     message_id = message_id_for(job.id, sender)
     msg = EmailMessage(policy=email.policy.SMTP)
-    msg["From"] = sender
+    if sender_name is None:
+        msg["From"] = sender
+    else:
+        msg["From"] = Address(display_name=sender_name, addr_spec=sender)
     msg["To"] = job.to
     msg["Subject"] = subject_for(rendered.title)
     msg["Date"] = email.utils.format_datetime(date.astimezone(UTC))

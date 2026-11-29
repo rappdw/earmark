@@ -272,9 +272,15 @@ class FakeTranscriber(FakeStage[TranscribeCall]):
 class FakeMailer(FakeStage[OutgoingMail]):
     """Records each message; with ``outbox`` set also writes ``<job_id>.eml`` (mode 0600)."""
 
-    def __init__(self, sender: str = FAKE_SENDER, outbox: Path | None = None) -> None:
+    def __init__(
+        self,
+        sender: str = FAKE_SENDER,
+        outbox: Path | None = None,
+        sender_name: str | None = None,
+    ) -> None:
         super().__init__()
         self.sender = sender
+        self.sender_name = sender_name
         self._outbox = outbox
 
     def send(self, mail: OutgoingMail) -> None:

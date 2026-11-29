@@ -250,6 +250,7 @@ def test_crash_after_data_resends_same_message_id(tmp_path: Path) -> None:
 
     class CrashingMailer:
         sender = "earmark@example.org"
+        sender_name = None
 
         def send(self, mail: OutgoingMail, /) -> None:
             recorded.append(mail)

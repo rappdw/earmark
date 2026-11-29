@@ -336,6 +336,25 @@ def test_worker_store_error_exits_1(fake_env: Path, monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.usefixtures("restore_root_logging")
+def test_worker_exits_2_on_a_bad_mail_file(fake_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.mail_file_helpers import write_mail_files
+
+    files = fake_env / "files"
+    files.mkdir()
+    mail_path, secret_path = write_mail_files(files)
+    secret_path.chmod(0o640)
+    monkeypatch.setenv("EARMARK_MAIL_BACKEND", "smtp")
+    monkeypatch.setenv("EARMARK_SMTP_AUTH", "xoauth2")
+    monkeypatch.setenv("EARMARK_MAIL_CONFIG", str(mail_path))
+    monkeypatch.setenv("EARMARK_MAIL_ACCOUNT", "earmark")
+    result = runner.invoke(app, ["worker", "--once"])
+    assert result.exit_code == 2
+    assert str(mail_path) in result.stderr
+    assert "has group or other permissions" in result.stderr
+    assert "SECRET-SENTINEL" not in result.stderr
+    assert not (fake_env / "data").exists()
+
+
 def test_worker_unbuilt_backend_exits_2(fake_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(

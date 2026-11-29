@@ -90,11 +90,27 @@ class SmtpStub:
     disconnect_at: DisconnectAt | None = None
     stall_after_payload: bool = False
     drip_s: float | None = None
+    # XOAUTH2 (step 38). accept_tokens None accepts any token; a refused token gets the
+    # challenge, then one line from the client (recorded), then the refusal, in which
+    # "{token}" is replaced by the token so a leak test can see an echo.
+    accept_tokens: frozenset[str] | None = None
+    xoauth2_challenge: str = (
+        "334 "
+        + base64.b64encode(
+            b'{"status":"400","schemes":"Bearer","scope":"' + REPLY_SENTINEL.encode() + b'"}'
+        ).decode()
+    )
+    xoauth2_refusal: str = f"535 5.7.8 Username and Password not accepted {_ECHO} {{token}}"
+    xoauth2_direct: bool = False  # refuse with the 535 at once, no challenge
+    xoauth2_reply: str | None = None  # a fixed reply instead (454, odd codes)
     # recorders
     connections: int = 0
     ehlo_names: list[str] = field(default_factory=list)
     commands: list[tuple[bool, str]] = field(default_factory=list)  # (over TLS, VERB)
     auth: list[tuple[str, str, bool]] = field(default_factory=list)  # (user, password, over TLS)
+    xoauth2: list[tuple[str, str, bool]] = field(default_factory=list)  # (user, token, TLS)
+    xoauth2_raw: list[str] = field(default_factory=list)  # the base64 as sent
+    xoauth2_after_challenge: list[bytes] = field(default_factory=list)
     mail_from: list[str] = field(default_factory=list)
     rcpt_to: list[str] = field(default_factory=list)
     messages: list[bytes] = field(default_factory=list)  # un-dot-stuffed
@@ -196,6 +212,9 @@ class SmtpStub:
 
     def _auth(self, sock: socket.socket, lines: _Lines, rest: str, tls: bool) -> None:
         mechanism, _, initial = rest.partition(" ")
+        if mechanism.upper() == "XOAUTH2":
+            self._xoauth2(sock, lines, initial, tls)
+            return
         if mechanism.upper() == "PLAIN":
             if not initial:
                 self._write(sock, "334 ")
@@ -211,6 +230,25 @@ class SmtpStub:
             password = base64.b64decode(lines.readline() or b"").decode()
         self.auth.append((user, password, tls))
         self._write(sock, self.auth_reply.replace("{password}", password).replace("{user}", user))
+
+    def _xoauth2(self, sock: socket.socket, lines: _Lines, initial: str, tls: bool) -> None:
+        if not initial:
+            self._write(sock, "334 ")
+            initial = (lines.readline() or b"").decode("ascii", "replace")
+        self.xoauth2_raw.append(initial)
+        user_part, _, rest = base64.b64decode(initial).decode().partition("\x01auth=Bearer ")
+        user = user_part.removeprefix("user=")
+        token = rest.removesuffix("\x01\x01")
+        self.xoauth2.append((user, token, tls))
+        if self.xoauth2_reply is not None:
+            self._write(sock, self.xoauth2_reply)
+        elif self.accept_tokens is None or token in self.accept_tokens:
+            self._write(sock, self.auth_reply)
+        else:
+            if not self.xoauth2_direct:
+                self._write(sock, self.xoauth2_challenge)
+                self.xoauth2_after_challenge.append(lines.readline() or b"")
+            self._write(sock, self.xoauth2_refusal.replace("{token}", token))
 
     def _data(self, sock: socket.socket, lines: _Lines) -> bool:
         """Read the message. False when the stub should hang up."""

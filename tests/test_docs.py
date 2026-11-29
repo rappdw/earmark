@@ -55,6 +55,7 @@ PLANS = [
     "docs/steps/30-pka-receiving-skill.md",
     "docs/steps/32-youtube-source.md",
     "docs/steps/35-own-certificate.md",
+    "docs/steps/38-mail-xoauth2.md",
 ]
 CONTRACT_DOCS = [
     "contract/README.md",
@@ -735,7 +736,7 @@ def test_deploy_doc_section_4_complete() -> None:
 def test_deploy_doc_mail_section() -> None:
     mail = section(read_doc("docs/deploy.md"), "## 8. ")
     names = [env_var(n) for n in Settings.model_fields if n.startswith("smtp_")]
-    assert len(names) == 7
+    assert len(names) == 8
     for needle in (
         *names,
         "EARMARK_MAX_ATTACHMENT_MB",
@@ -1772,3 +1773,72 @@ def test_no_step_37b_notes_left() -> None:
         assert "37b" not in read_doc(doc), doc
     for path in sorted((ROOT / "src" / "earmark").rglob("*.py")):
         assert "37b" not in path.read_text(encoding="utf-8"), path.relative_to(ROOT)
+
+
+# --- OAuth sign-in (step 38) ---------------------------------------------------------------
+
+
+def test_deploy_doc_xoauth2_section() -> None:
+    text = section(read_doc("docs/deploy.md"), "### 8.8 ")
+    for needle in (
+        "EARMARK_SMTP_AUTH",
+        "EARMARK_MAIL_CONFIG",
+        "EARMARK_MAIL_ACCOUNT",
+        "XOAUTH2",
+        "client_secret_file",
+        "0600",
+        "0400",
+        "mail.json",
+        "mail status",
+        "receive_from",
+        "dmarc=pass",
+        "never be added to the router's own `mail.json`",
+    ):
+        assert needle in _flat(text), needle
+
+
+def test_deploy_doc_mail_file_example_loads(tmp_path: Path) -> None:
+    import json
+
+    from earmark.mail.mailfile import load_mail_account
+
+    text = section(read_doc("docs/deploy.md"), "### 8.8 ")
+    document = json.loads(first_fence(after_marker(text, "mail-file-example"), "json").body)
+    [account_line] = re.findall(r"^EARMARK_MAIL_ACCOUNT=(\S+)$", text, re.MULTILINE)
+    secret = tmp_path / "client-secret"
+    secret.write_text("a-secret\n")
+    secret.chmod(0o600)
+    document["accounts"][account_line]["auth"]["client_secret_file"] = str(secret)
+    mail_file = tmp_path / "mail.json"
+    mail_file.write_text(json.dumps(document))
+    mail_file.chmod(0o600)
+    loaded = load_mail_account(mail_file, account_line)
+    assert loaded.address == "earmark@example.org"
+    assert loaded.from_name == "earmark"
+    [config_line] = re.findall(r"^EARMARK_MAIL_CONFIG=(\S+)$", text, re.MULTILINE)
+    assert config_line == "/etc/earmark/mail.json"
+
+
+def test_deploy_doc_xoauth2_override() -> None:
+    text = after_marker(read_doc("docs/deploy.md"), "xoauth2-override")
+    loaded = yaml.load(first_fence(text, "yaml").body, Loader=_compose_loader())  # noqa: S506
+    assert set(loaded["services"]) == {"worker"}  # the API container needs neither file
+    volumes = loaded["services"]["worker"]["volumes"]
+    assert len(volumes) == 2
+    for volume in volumes:
+        assert volume["type"] == "bind"
+        assert volume["read_only"] is True
+        assert volume["target"] == volume["source"]
+        assert volume["source"].startswith("/")
+
+
+def test_runbook_phase_5_covers_xoauth2() -> None:
+    phase = _phases()[5]
+    for needle in ("EARMARK_SMTP_AUTH=xoauth2", "mail status", "XOAUTH2 login accepted"):
+        assert needle in _flat(phase), needle
+
+
+def test_claude_md_secret_rule_names_the_oauth_values() -> None:
+    flat = _flat(read_doc("CLAUDE.md"))
+    for needle in ("OAuth client secret", "access token", "XOAUTH2 initial response"):
+        assert needle in flat, needle

@@ -36,9 +36,11 @@ from tests.ntfy_stub import (
     UNAUTHORIZED,
     json_reply,
 )
+from tests.oauth_stub import token_stub_factory
 from tests.smtp_stub import REPLY_SENTINEL, SmtpStub, stub_factory, trusted_test_context
 
 make_stub = pytest.fixture(stub_factory)
+make_token_stub = pytest.fixture(token_stub_factory)
 TOKEN_OK = "t" * 40
 ASR_URL = "http://asr.test:8000/v1"
 NOT_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
@@ -1718,3 +1720,126 @@ def test_doctor_online_api_server_skipped_without_token(tmp_path: Path) -> None:
 def test_doctor_online_no_api_server_line_when_off(tmp_path: Path) -> None:
     results = check(make_settings(tmp_path), online=True, probes=_health_probes(_unreachable))
     assert "api server" not in results
+
+
+# -- the mail checks with XOAUTH2 (step 38) ---------------------------------------------------
+
+
+def xoauth2_doctor_settings(tmp_path: Path, **overrides: Any) -> Settings:
+    from tests.mail_file_helpers import write_mail_files
+
+    files = tmp_path / "mailfiles"
+    files.mkdir(parents=True, exist_ok=True)
+    mail_path, _ = write_mail_files(files, mutate=overrides.pop("mutate", None))
+    values: dict[str, Any] = {
+        "mail_backend": "smtp",
+        "smtp_auth": "xoauth2",
+        "mail_config": mail_path,
+        "mail_account": "earmark",
+    }
+    values.update(overrides)
+    return make_settings(tmp_path, **values)
+
+
+def xoauth2_probes(stub: SmtpStub, tokens: Any) -> Probes:
+    return Probes(
+        smtp_socket_factory=stub.socket_factory,
+        smtp_context_factory=trusted_test_context,
+        oauth_socket_factory=tokens.socket_factory,
+        timeout_s=5.0,
+    )
+
+
+def _forbid(host: str, port: int, timeout: float) -> socket.socket:
+    raise AssertionError("an offline check opened a connection")
+
+
+def test_mail_check_xoauth2_ok(tmp_path: Path) -> None:
+    settings = xoauth2_doctor_settings(tmp_path)
+    result = status(settings, "mail")
+    assert result == CheckResult(
+        "mail",
+        "ok",
+        "smtp to smtp.test:587 (starttls), XOAUTH2 as e…@example.org "
+        f"(account earmark in {settings.mail_config}), token from smtp.test, timeout 60 s",
+    )
+
+
+def test_mail_check_xoauth2_fails_on_the_files(tmp_path: Path) -> None:
+    settings = xoauth2_doctor_settings(tmp_path)
+    assert settings.mail_config is not None
+    (settings.mail_config.parent / "client-secret").chmod(0o644)
+    results = check(settings)
+    assert results["mail"].status == "fail"
+    assert "client_secret_file" in results["mail"].detail
+    assert "SECRET-SENTINEL" not in results["mail"].detail
+    assert [n for n, r in results.items() if r.status == "fail"] == ["mail"]
+    gone = xoauth2_doctor_settings(
+        tmp_path / "other", mutate=lambda d: d["accounts"].pop("earmark")
+    )
+    assert "has no account earmark" in status(gone, "mail").detail
+
+
+def test_mail_check_offline_makes_no_connection(tmp_path: Path) -> None:
+    probes = Probes(smtp_socket_factory=_forbid, oauth_socket_factory=_forbid)
+    check(xoauth2_doctor_settings(tmp_path), probes=probes)
+
+
+def test_online_smtp_xoauth2_ok(
+    tmp_path: Path, make_stub: Callable[..., SmtpStub], make_token_stub: Callable[..., Any]
+) -> None:
+    from tests.oauth_stub import TokenReply, token_json
+
+    stub = make_stub(auth_mechanisms="XOAUTH2")
+    tokens = make_token_stub(TokenReply(body=token_json("tok-1")))
+    result = status(
+        xoauth2_doctor_settings(tmp_path),
+        "smtp",
+        online=True,
+        probes=xoauth2_probes(stub, tokens),
+    )
+    assert result.status == "ok"
+    assert result.detail.startswith("smtp.test:587: TLSv1.")
+    assert result.detail.endswith(
+        ", XOAUTH2 login accepted with a token from smtp.test (expires in 28800 s), nothing sent"
+    )
+    stub.join()
+    assert not {"MAIL", "RCPT", "DATA"} & {verb.upper() for verb in stub.verbs}
+    assert stub.xoauth2 == [("earmark@example.org", "tok-1", True)]
+
+
+def test_online_smtp_xoauth2_used_once_wording(
+    tmp_path: Path, make_stub: Callable[..., SmtpStub], make_token_stub: Callable[..., Any]
+) -> None:
+    from tests.oauth_stub import TokenReply, token_json
+
+    stub = make_stub(auth_mechanisms="XOAUTH2")
+    tokens = make_token_stub(TokenReply(body=token_json("tok-1", expires_in=None)))
+    result = status(
+        xoauth2_doctor_settings(tmp_path), "smtp", online=True, probes=xoauth2_probes(stub, tokens)
+    )
+    assert result.status == "ok"
+    assert "(no expiry given, used once)" in result.detail
+
+
+def test_online_smtp_xoauth2_token_failure(
+    tmp_path: Path, make_stub: Callable[..., SmtpStub], make_token_stub: Callable[..., Any]
+) -> None:
+    from tests.oauth_stub import TokenReply
+
+    stub = make_stub(auth_mechanisms="XOAUTH2")
+    tokens = make_token_stub(TokenReply(status=401))
+    result = status(
+        xoauth2_doctor_settings(tmp_path), "smtp", online=True, probes=xoauth2_probes(stub, tokens)
+    )
+    assert result.status == "fail"
+    assert "account earmark in EARMARK_MAIL_CONFIG" in result.detail
+    stub.join()
+    assert "AUTH" not in {verb.upper() for verb in stub.verbs}
+
+
+def test_online_smtp_skipped_when_xoauth2_mail_check_failed(tmp_path: Path) -> None:
+    settings = xoauth2_doctor_settings(tmp_path, mutate=lambda d: d.pop("version"))
+    results = check(settings, online=True, probes=Probes(smtp_socket_factory=_forbid))
+    assert results["mail"].status == "fail"
+    assert results["smtp"] == CheckResult("smtp", "skip", "offline check failed")

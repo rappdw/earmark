@@ -87,7 +87,8 @@ Edit `.env`:
 - `EARMARK_API_TOKEN`: generate one with
   `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`.
 - `EARMARK_ALLOWED_RECIPIENTS`: who may receive transcripts (section 9).
-- The `EARMARK_SMTP_*` settings: the sending mailbox (section 8).
+- The `EARMARK_SMTP_*` settings: the sending mailbox (section 8), or with OAuth sign-in
+  `EARMARK_SMTP_AUTH=xoauth2` and a mail file (section 8.8).
 - Optionally the ntfy settings (section 10).
 - `APP_UID` and `APP_GID` are only needed if 1000 is unsuitable.
 
@@ -584,6 +585,8 @@ EARMARK_SMTP_FROM=earmark@example.org
   PKA addresses, which is not known yet (runbook phase 6 finds it). If AMAP limits the whole
   message, base64 makes the message about 1.37 times the attachments.
 - The password is printable ASCII, and spaces are allowed: single-quote it in `.env`.
+- A mailbox that signs in with OAuth uses 8.8 instead of the host, username, password and
+  sender lines.
 - TLS is always verified, AUTH happens only after TLS, and there is no plaintext mode. A
   server without STARTTLS fails delivery.
 
@@ -648,6 +651,114 @@ The answers:
 - 409: the job has no transcript yet, or it failed or was skipped before it had one.
 - 410: the episode's cache was deleted; share it again.
 - A job that failed on `EARMARK_MAX_ATTACHMENT_MB` still has its transcript here.
+
+### 8.8 Sign-in with OAuth (XOAUTH2)
+
+Use this when the sending mailbox signs in with OAuth instead of an app password: the
+provider gives the mailbox an OAuth client, and SMTP accepts `AUTH XOAUTH2` with an access
+token. It is a second mode of the `smtp` mailer, chosen with `EARMARK_SMTP_AUTH=xoauth2`;
+`password` (8.4) stays the default and is unchanged.
+
+earmark reads one account from a **mail file** in the AMAP router's `mail.json` format
+(`version`, a `provider` block, and `accounts`), and the client secret from a separate **secret
+file** that the account names. Give earmark a mail file of its own. earmark's account must
+never be added to the router's own `mail.json`: that file belongs to the router on the PKA
+host, and the two programs read different keys from it. earmark ignores every key it does not
+use, such as `receive_from`, so a copy of a router's file also loads, but keep them apart.
+
+<!-- mail-file-example -->
+```json
+{
+  "version": 1,
+  "provider": {
+    "smtp_host": "smtp.example.org",
+    "smtp_port": 587,
+    "smtp_security": "starttls",
+    "oauth_token_url": "https://login.example.org/oauth2/token",
+    "oauth_scope": "https://mail.example.org/.default"
+  },
+  "accounts": {
+    "earmark": {
+      "address": "earmark@example.org",
+      "from_name": "earmark",
+      "auth": {
+        "method": "xoauth2",
+        "client_id": "00000000-0000-0000-0000-000000000000",
+        "client_secret_file": "/etc/earmark/client-secret"
+      }
+    }
+  }
+}
+```
+
+The settings, in `.env`:
+
+```bash
+EARMARK_MAIL_BACKEND=smtp
+EARMARK_SMTP_AUTH=xoauth2
+EARMARK_MAIL_CONFIG=/etc/earmark/mail.json
+EARMARK_MAIL_ACCOUNT=earmark
+```
+
+- **What comes from the file.** The server, port and security (`implicit` is implicit TLS),
+  the sender address (the envelope sender, the `From` address, the EHLO name and the
+  `Message-ID` domain), an optional display name (`from_name`, so the header reads `From:
+  earmark <earmark@example.org>`), the token URL and optional scope, and the client id.
+- **What earmark refuses.** With `xoauth2`, setting any of `EARMARK_SMTP_HOST`,
+  `EARMARK_SMTP_PORT`, `EARMARK_SMTP_SECURITY`, `EARMARK_SMTP_USERNAME`,
+  `EARMARK_SMTP_PASSWORD` or `EARMARK_SMTP_FROM` stops the start, naming each one. That
+  includes the `EARMARK_SMTP_SECURITY=starttls` line of an older `.env`: remove it when you
+  switch. With `password`, `EARMARK_MAIL_CONFIG` and `EARMARK_MAIL_ACCOUNT` are refused.
+  `EARMARK_SMTP_TIMEOUT_S` applies in both modes.
+- **The files.** Both paths are absolute. The secret file holds the client secret on one line
+  and has mode `0600` or `0400`; earmark refuses one that group or others can read. The mail
+  file must not be writable by group or others (`0600` is what to use), because whoever can
+  write it chooses where the secret is sent. earmark never writes, creates or changes either
+  file, and it reads the secret again at every token request, so a rotated secret needs no
+  restart. Both files are checked when the worker starts and by `doctor`; `earmark serve`
+  reads neither.
+- **Under compose** the worker needs both files. Mount them, read-only, at the same paths the
+  mail file names, in a `compose.override.yaml` next to `compose.yaml` (merge it with an
+  override you already have). The API container needs neither.
+
+<!-- xoauth2-override -->
+```yaml
+services:
+  worker:
+    volumes:
+      - type: bind
+        source: /etc/earmark/mail.json
+        target: /etc/earmark/mail.json
+        read_only: true
+      - type: bind
+        source: /etc/earmark/client-secret
+        target: /etc/earmark/client-secret
+        read_only: true
+```
+
+- **The token.** earmark makes one client-credentials request to the token URL (HTTPS, the
+  certificate verified, no redirect followed, 30 s at most), keeps the access token in memory,
+  reuses it until 300 s before it expires, and signs in with `AUTH XOAUTH2`. A token the
+  server refuses is replaced and the send is tried once more; a second refusal fails the job
+  and names the account and the mail file. A token that comes with no usable expiry is used
+  once. The whole send, the token request and the retry together, fits in
+  `EARMARK_SMTP_TIMEOUT_S`; raise it (at most 90) if the token endpoint is slow.
+- **Nothing secret is logged.** The client secret, the token, the sign-in line, the token
+  endpoint's answer and the SMTP server's reply text are never in a log, a job error, a push
+  or doctor's output.
+- **A server without XOAUTH2** fails before any token is requested.
+- **doctor and a second token.** `doctor --online` fetches a token and logs in. If your
+  provider makes a new token revoke the old one, the worker's next send is refused once and
+  recovers by itself.
+
+**Check:** `docker compose run --rm worker doctor` shows `ok mail smtp to
+smtp.example.org:587 (starttls), XOAUTH2 as e…@example.org (account earmark in
+/etc/earmark/mail.json), token from login.example.org, timeout 60 s`. `doctor --online` shows
+`ok smtp smtp.example.org:587: TLSv1.3, XOAUTH2 login accepted with a token from
+login.example.org (expires in 28800 s), nothing sent`. After a real delivery (runbook phase
+5), `mail status` on the PKA host shows the message as delivered, and its
+`Authentication-Results` shows `dmarc=pass`. Allow earmark's address in the router's
+`receive_from` list for each PKA address (8.5).
 
 ## 9. Recipients: EARMARK_ALLOWED_RECIPIENTS
 

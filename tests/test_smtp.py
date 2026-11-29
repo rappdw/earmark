@@ -6,6 +6,7 @@ import socket
 import ssl
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -533,9 +534,53 @@ def test_enhanced_status(reply: bytes, expected: str | None) -> None:
 def test_source_never_sets_debuglevel_or_makes_msgid() -> None:
     pattern = re.compile(r"make_msgid|set_debuglevel|getfqdn|_create_stdlib_context|sendmail\(")
     files = sorted((SOURCE / "mail").glob("*.py"))
-    assert {f.name for f in files} >= {"smtp.py", "message.py", "note.py"}
+    assert {f.name for f in files} >= {
+        "smtp.py",
+        "message.py",
+        "note.py",
+        "net.py",
+        "mailfile.py",
+        "oauth.py",
+    }
     for path in files:
         assert not pattern.search(path.read_text()), path.name
+
+
+def test_smtp_login_is_only_the_password_modes() -> None:
+    text = (SOURCE / "mail" / "smtp.py").read_text()
+    assert "smtp.auth(" not in text  # SMTP.auth would copy the server's reply into an exception
+    assert text.count(".login(") == 1
+
+
+def test_options_need_exactly_one_mode(tmp_path: Path) -> None:
+    base = options()
+    with pytest.raises(ValueError, match="username and password, or an OAuth account"):
+        replace(base, username=None, password=None)
+    with pytest.raises(ValueError, match="username and password, or an OAuth account"):
+        replace(base, password=None)
+    from tests.mail_file_helpers import xoauth2_settings
+
+    # an OAuth account with a password as well is refused too
+    account = SmtpOptions.from_settings(xoauth2_settings(tmp_path)).oauth
+    assert account is not None
+    with pytest.raises(ValueError, match="username and password, or an OAuth account"):
+        replace(base, oauth=account)
+
+
+def test_password_mode_never_contacts_a_token_endpoint(make_stub: StubMaker) -> None:
+    def forbidden(host: str, port: int, timeout: float) -> socket.socket:
+        raise AssertionError("a token endpoint was contacted in password mode")
+
+    stub = make_stub()
+    client = SmtpMailer(
+        options(),
+        socket_factory=stub.socket_factory,
+        context_factory=trusted_test_context,
+        token_socket_factory=forbidden,
+    )
+    client.send(make_mail())
+    assert client.check_login().xoauth2 is False
+    assert client.sender_name is None
 
 
 def test_live_test_is_skipped_without_its_variables() -> None:

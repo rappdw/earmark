@@ -359,6 +359,7 @@ class Pipeline:
             transcript,
             first_shared_at=first_shared_at,
             sender=self._b.mailer.sender,
+            sender_name=self._b.mailer.sender_name,
             date=self._clock(),
             max_attachment_bytes=self._max_attachment_bytes,
         )

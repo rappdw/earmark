@@ -4,10 +4,17 @@ import ipaddress
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, ValidationError, ValidationInfo, field_validator
+from pydantic import (
+    Field,
+    SecretStr,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from earmark.recipients import ALL, RecipientPolicy, normalize_address
@@ -19,6 +26,7 @@ AsrBackend = Literal["faster_whisper", "remote", "fake"]
 NotifyBackend = Literal["ntfy", "fake", "none"]
 MailBackend = Literal["smtp", "fake"]
 SmtpSecurity = Literal["starttls", "tls"]
+SmtpAuth = Literal["password", "xoauth2"]
 LlmBackend = Literal["none", "ollama", "llama_cpp", "vllm", "fake"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 AsrDevice = Literal["auto", "cpu", "cuda"]
@@ -37,6 +45,16 @@ AsrComputeType = Literal[
 
 SMTP_DEFAULT_PORTS: Final[Mapping[str, int]] = {"starttls": 587, "tls": 465}
 SMTP_TIMEOUT_MAX_S: Final = 90.0
+MAIL_ACCOUNT_PATTERN: Final = re.compile(r"[!-~]{1,64}")  # printable ASCII, no space
+# The settings a mail file gives under EARMARK_SMTP_AUTH=xoauth2; setting one is a conflict.
+XOAUTH2_FROM_FILE: Final = (
+    "smtp_host",
+    "smtp_port",
+    "smtp_security",
+    "smtp_username",
+    "smtp_password",
+    "smtp_from",
+)
 ASR_BATCH_SIZE_MAX: Final = 64
 # The worker's stop grace (compose stop_grace_period, systemd TimeoutStopSec) must be at least
 # SMTP_TIMEOUT_MAX_S + WORKER_STOP_MARGIN_S. The margin covers the push (ntfy: 5 s connect,
@@ -201,6 +219,14 @@ def check_local_base_url(url: str) -> str:
     return f"{scheme}://{parts.netloc}"
 
 
+def check_smtp_host(value: str) -> str:
+    """The stripped host name; ValueError (without the input) when it is not one."""
+    v = value.strip()
+    if not v or any(c.isspace() for c in v) or "/" in v or "@" in v or "://" in v:
+        raise ValueError("must be a host name such as smtp.example.org")
+    return v
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix=ENV_PREFIX,
@@ -261,6 +287,13 @@ class Settings(BaseSettings):
     job_max_attempts: int = Field(4, ge=1, description="Attempts before a job fails.")
     job_lease_seconds: int = Field(900, gt=0, description="Job lease duration.")
     worker_poll_seconds: float = Field(2.0, gt=0, description="Worker poll interval.")
+    smtp_auth: SmtpAuth = Field(
+        "password", description="SMTP sign-in: password or xoauth2 (a mail file)."
+    )
+    mail_config: Path | None = Field(None, description="xoauth2: the mail file's absolute path.")
+    mail_account: str | None = Field(
+        None, description="xoauth2: the account's key in the mail file."
+    )
     smtp_host: str | None = Field(None, description="SMTP submission server host name.")
     smtp_port: int | None = Field(
         None, ge=1, le=65535, description="SMTP port (default 587, or 465 for tls)."
@@ -455,15 +488,60 @@ class Settings(BaseSettings):
     def _lower_smtp_security(cls, v: object) -> object:
         return v.strip().lower() if isinstance(v, str) else v
 
-    @field_validator("smtp_host")
+    @field_validator("smtp_auth", mode="before")
     @classmethod
-    def _check_smtp_host(cls, v: str | None) -> str | None:
+    def _lower_smtp_auth(cls, v: object) -> object:
+        return v.strip().lower() if isinstance(v, str) else v
+
+    @field_validator("mail_config")
+    @classmethod
+    def _check_mail_config(cls, v: Path | None) -> Path | None:
+        if v is not None and not v.is_absolute():
+            raise ValueError("must be an absolute path, such as /etc/earmark/mail.json")
+        return v
+
+    @field_validator("mail_account")
+    @classmethod
+    def _check_mail_account(cls, v: str | None) -> str | None:
         if v is None:
             return None
         v = v.strip()
-        if not v or any(c.isspace() for c in v) or "/" in v or "@" in v or "://" in v:
-            raise ValueError("must be a host name such as smtp.example.org")
+        if not v:
+            return None
+        if MAIL_ACCOUNT_PATTERN.fullmatch(v) is None:
+            raise ValueError(
+                "must be the account's key in the mail file: printable ASCII without spaces, "
+                "at most 64 characters"
+            )
         return v
+
+    @model_validator(mode="after")
+    def _check_mail_auth(self) -> Self:
+        lines: list[str] = []
+        if self.smtp_auth == "xoauth2":
+            lines.extend(
+                f"{env_var(name)}: must not be set with EARMARK_SMTP_AUTH=xoauth2; the mail "
+                "file gives it (remove it from the environment or .env)"
+                for name in XOAUTH2_FROM_FILE
+                if name in self.model_fields_set and getattr(self, name) is not None
+            )
+            if self.mail_config is None:
+                lines.append("EARMARK_MAIL_CONFIG: required when EARMARK_SMTP_AUTH=xoauth2")
+            if self.mail_account is None:
+                lines.append("EARMARK_MAIL_ACCOUNT: required when EARMARK_SMTP_AUTH=xoauth2")
+        else:
+            if self.mail_config is not None:
+                lines.append("EARMARK_MAIL_CONFIG: only used with EARMARK_SMTP_AUTH=xoauth2")
+            if self.mail_account is not None:
+                lines.append("EARMARK_MAIL_ACCOUNT: only used with EARMARK_SMTP_AUTH=xoauth2")
+        if lines:
+            raise ValueError("\n".join(lines))
+        return self
+
+    @field_validator("smtp_host")
+    @classmethod
+    def _check_smtp_host(cls, v: str | None) -> str | None:
+        return None if v is None else check_smtp_host(v)
 
     @field_validator("smtp_username")
     @classmethod
@@ -573,6 +651,9 @@ def load_settings(*, env_file: Path | str | None = ".env") -> Settings:
         lines: list[str] = []
         for err in exc.errors(include_input=False, include_url=False):
             loc = err["loc"]
-            prefix = env_var(str(loc[0])) if loc else "EARMARK"
-            lines.append(f"{prefix}: {err['msg']}")
+            if not loc:  # a model-level check wrote its own lines, each naming its setting
+                msg = err["msg"].removeprefix("Value error, ")
+                lines.extend(line for line in msg.split("\n") if line)
+                continue
+            lines.append(f"{env_var(str(loc[0]))}: {err['msg']}")
         raise ConfigError(lines) from None

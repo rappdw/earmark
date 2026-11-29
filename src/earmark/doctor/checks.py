@@ -376,9 +376,21 @@ class OfflineChecks:
         except ConfigError as exc:
             return CheckResult("mail", "fail", config_text(exc))
         close_quietly(built)
-        from earmark.mail.smtp import SmtpOptions
+        from earmark.mail.smtp import SmtpMailer
+        from earmark.recipients import mask_address
 
-        options = SmtpOptions.from_settings(s)
+        if not isinstance(built, SmtpMailer):  # the smtp builder always makes one
+            return CheckResult("mail", "fail", "the smtp backend did not build an SMTP mailer")
+        options = built.options
+        if options.oauth is not None:
+            return CheckResult(
+                "mail",
+                "ok",
+                f"smtp to {options.host}:{options.port} ({options.security}), "
+                f"XOAUTH2 as {mask_address(options.sender)} "
+                f"(account {options.oauth.account} in {options.oauth.mail_file}), "
+                f"token from {options.oauth.token_host}, timeout {options.timeout_s:g} s",
+            )
         return CheckResult(
             "mail",
             "ok",

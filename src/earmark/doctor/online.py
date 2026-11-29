@@ -452,11 +452,24 @@ def smtp_login(settings: Settings, probes: Probes) -> CheckResult:
         options,
         socket_factory=probes.smtp_socket_factory,
         context_factory=probes.smtp_context_factory or DEFAULT_CONTEXT_FACTORY,
+        token_socket_factory=probes.oauth_socket_factory,
     )
     try:
         report = mailer.check_login(timeout_s=min(probes.timeout_s, options.timeout_s))
     except EarmarkError as exc:
         return CheckResult(name, "fail", exc.message)
+    if options.oauth is not None:
+        expiry = (
+            "no expiry given, used once"
+            if report.token_expires_in_s is None
+            else f"expires in {report.token_expires_in_s} s"
+        )
+        return CheckResult(
+            name,
+            "ok",
+            f"{options.host}:{options.port}: {report.tls_version}, XOAUTH2 login accepted "
+            f"with a token from {options.oauth.token_host} ({expiry}), nothing sent",
+        )
     return CheckResult(
         name,
         "ok",

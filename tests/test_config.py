@@ -374,6 +374,9 @@ def test_settings_fields_are_exactly() -> None:
         "job_max_attempts",
         "job_lease_seconds",
         "worker_poll_seconds",
+        "smtp_auth",
+        "mail_config",
+        "mail_account",
         "smtp_host",
         "smtp_port",
         "smtp_security",
@@ -921,3 +924,142 @@ def test_env_example_has_the_llm_section() -> None:
     text = (ROOT / ".env.example").read_text()
     assert "EARMARK_LLM_BACKEND=none" in text
     assert "EARMARK_LLM_MAX_TRANSCRIPT_CHARS=400000" in text
+
+
+# -- EARMARK_SMTP_AUTH=xoauth2 (step 38) -----------------------------------------------------
+
+_XOAUTH2_CONFLICT = "must not be set with EARMARK_SMTP_AUTH=xoauth2; "
+_FROM_FILE_VALUES = {
+    "EARMARK_SMTP_HOST": "smtp.example.org",
+    "EARMARK_SMTP_PORT": "587",
+    "EARMARK_SMTP_SECURITY": "starttls",
+    "EARMARK_SMTP_USERNAME": "mailer",
+    "EARMARK_SMTP_PASSWORD": "sentinel-pw",
+    "EARMARK_SMTP_FROM": "earmark@example.org",
+}
+
+
+def _xoauth2_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EARMARK_SMTP_AUTH", "xoauth2")
+    monkeypatch.setenv("EARMARK_MAIL_CONFIG", "/etc/earmark/mail.json")
+    monkeypatch.setenv("EARMARK_MAIL_ACCOUNT", "earmark")
+
+
+def test_xoauth2_settings_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    _xoauth2_env(monkeypatch)
+    s = load_settings(env_file=None)
+    assert s.smtp_auth == "xoauth2"
+    assert s.mail_config == Path("/etc/earmark/mail.json")
+    assert s.mail_account == "earmark"
+
+
+@pytest.mark.parametrize("name", sorted(_FROM_FILE_VALUES))
+@pytest.mark.parametrize("via", ["environment", "dotenv"])
+def test_xoauth2_refuses_each_smtp_setting(
+    name: str, via: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _xoauth2_env(monkeypatch)
+    env_file: Path | None = None
+    if via == "environment":
+        monkeypatch.setenv(name, _FROM_FILE_VALUES[name])
+    else:
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"{name}={_FROM_FILE_VALUES[name]}\n")
+    with pytest.raises(ConfigError) as info:
+        load_settings(env_file=env_file)
+    [line] = info.value.errors
+    assert line.startswith(f"{name}: {_XOAUTH2_CONFLICT}")
+    assert "sentinel-pw" not in line
+
+
+def test_xoauth2_reports_every_conflict_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    _xoauth2_env(monkeypatch)
+    for name, value in _FROM_FILE_VALUES.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(ConfigError) as info:
+        load_settings(env_file=None)
+    assert [line.split(":")[0] for line in info.value.errors] == list(_FROM_FILE_VALUES)
+
+
+def test_xoauth2_needs_mail_config_and_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EARMARK_SMTP_AUTH", "xoauth2")
+    with pytest.raises(ConfigError) as info:
+        load_settings(env_file=None)
+    assert info.value.errors == [
+        "EARMARK_MAIL_CONFIG: required when EARMARK_SMTP_AUTH=xoauth2",
+        "EARMARK_MAIL_ACCOUNT: required when EARMARK_SMTP_AUTH=xoauth2",
+    ]
+    monkeypatch.setenv("EARMARK_MAIL_CONFIG", "/etc/earmark/mail.json")
+    with pytest.raises(ConfigError) as info:
+        load_settings(env_file=None)
+    assert info.value.errors == ["EARMARK_MAIL_ACCOUNT: required when EARMARK_SMTP_AUTH=xoauth2"]
+
+
+def test_mail_settings_refused_with_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EARMARK_MAIL_CONFIG", "/etc/earmark/mail.json")
+    monkeypatch.setenv("EARMARK_MAIL_ACCOUNT", "earmark")
+    with pytest.raises(ConfigError) as info:
+        load_settings(env_file=None)
+    assert info.value.errors == [
+        "EARMARK_MAIL_CONFIG: only used with EARMARK_SMTP_AUTH=xoauth2",
+        "EARMARK_MAIL_ACCOUNT: only used with EARMARK_SMTP_AUTH=xoauth2",
+    ]
+
+
+def test_mail_config_must_be_absolute(monkeypatch: pytest.MonkeyPatch) -> None:
+    _xoauth2_env(monkeypatch)
+    monkeypatch.setenv("EARMARK_MAIL_CONFIG", "mail.json")
+    with pytest.raises(ConfigError) as info:
+        load_settings(env_file=None)
+    [line] = info.value.errors
+    assert line.startswith("EARMARK_MAIL_CONFIG: ")
+    assert "absolute path" in line
+
+
+@pytest.mark.parametrize("value", ["a b", "é", "x" * 65])
+def test_mail_account_pattern(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    _xoauth2_env(monkeypatch)
+    monkeypatch.setenv("EARMARK_MAIL_ACCOUNT", value)
+    with pytest.raises(ConfigError) as info:
+        load_settings(env_file=None)
+    [line] = info.value.errors
+    assert line.startswith("EARMARK_MAIL_ACCOUNT: ")
+    monkeypatch.setenv("EARMARK_MAIL_ACCOUNT", "x" * 64)
+    assert load_settings(env_file=None).mail_account == "x" * 64
+
+
+def test_smtp_auth_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    _xoauth2_env(monkeypatch)
+    monkeypatch.setenv("EARMARK_SMTP_AUTH", " XOAUTH2 ")
+    assert load_settings(env_file=None).smtp_auth == "xoauth2"
+    monkeypatch.setenv("EARMARK_SMTP_AUTH", "oauth")
+    with pytest.raises(ConfigError) as info:
+        load_settings(env_file=None)
+    assert info.value.errors[0].startswith("EARMARK_SMTP_AUTH: ")
+
+
+def test_empty_smtp_variable_is_not_a_conflict(monkeypatch: pytest.MonkeyPatch) -> None:
+    _xoauth2_env(monkeypatch)
+    monkeypatch.setenv("EARMARK_SMTP_HOST", "")
+    assert load_settings(env_file=None).smtp_auth == "xoauth2"
+
+
+def test_settings_load_reads_no_mail_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from earmark.mail.smtp import build_smtp_mailer
+
+    _xoauth2_env(monkeypatch)
+    missing = tmp_path / "absent.json"
+    monkeypatch.setenv("EARMARK_MAIL_CONFIG", str(missing))
+    settings = load_settings(env_file=None)  # loads: the file is read by the mailer's builder
+    with pytest.raises(ConfigError) as info:
+        build_smtp_mailer(settings)
+    assert str(missing) in info.value.errors[0]
+    assert "ENOENT" in info.value.errors[0]
+
+
+def test_env_example_has_the_xoauth2_settings() -> None:
+    text = (ROOT / ".env.example").read_text()
+    for name in ("EARMARK_SMTP_AUTH", "EARMARK_MAIL_CONFIG", "EARMARK_MAIL_ACCOUNT"):
+        assert f"# {name}=" in text, name
+    assert "\n# EARMARK_SMTP_SECURITY=starttls\n" in text
+    assert "\nEARMARK_SMTP_SECURITY=" not in text

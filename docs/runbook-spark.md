@@ -244,7 +244,11 @@ Then read the messages with the Python reader in the
 1. Set up the mailbox, its SPF, DKIM and DMARC DNS records and the app password: deploy sections
    [8.2 to 8.4](deploy.md#84-the-app-password-and-the-settings).
 2. In `.env`, replace the `EARMARK_MAIL_BACKEND=fake` line with the 8.4 lines
-   (`EARMARK_MAIL_BACKEND=smtp` and the `EARMARK_SMTP_*` settings).
+   (`EARMARK_MAIL_BACKEND=smtp` and the `EARMARK_SMTP_*` settings). For a mailbox that signs
+   in with OAuth, use [deploy.md 8.8](deploy.md#88-sign-in-with-oauth-xoauth2) instead:
+   `EARMARK_SMTP_AUTH=xoauth2`, `EARMARK_MAIL_CONFIG` and `EARMARK_MAIL_ACCOUNT`, with the
+   mail file and the secret file mounted into the worker, and no other `EARMARK_SMTP_*`
+   setting except `EARMARK_SMTP_TIMEOUT_S`.
 3. Recreate the containers and check the login:
 
    ```bash
@@ -258,7 +262,8 @@ Then read the messages with the Python reader in the
 
 **Check:** a message reaches your own address, and you open it:
 
-- doctor shows `mail ok` and `smtp ok … login accepted, nothing sent`;
+- doctor shows `mail ok` and `smtp ok … login accepted, nothing sent` (with OAuth sign-in,
+  `smtp ok … XOAUTH2 login accepted with a token from …, nothing sent`);
 - within a minute a message reaches `you@example.org` with the subject `[earmark] <the
   episode title>`;
 - its body names both attachments (`….md` as the transcript note, and `….instructions.md`)
@@ -268,7 +273,8 @@ Then read the messages with the Python reader in the
 - `GET /jobs/<job id>` shows `delivery_state` `sent` with `sent_at`;
 - the original message's `Authentication-Results` header shows `dkim=pass` with
   `header.d=example.org`, and `dmarc=pass`. If DMARC fails, fix it before phase 6: AMAP's
-  router does not make the attachments of mail that fails DMARC readable.
+  router does not make the attachments of mail that fails DMARC readable;
+- with OAuth sign-in, `mail status` on the PKA host lists the message as delivered.
 
 ## Phase 6: The PKA recipients and AMAP
 

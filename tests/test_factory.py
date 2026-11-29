@@ -284,6 +284,54 @@ def test_fake_mailer_writes_outbox(tmp_path: Path) -> None:
     assert mailer.sender == "me@example.net"
 
 
+def test_xoauth2_builds_smtp_mailer(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    from earmark.mail.smtp import SmtpMailer
+    from tests.mail_file_helpers import xoauth2_settings
+
+    files = tmp_path / "files"
+    files.mkdir()
+    base = xoauth2_settings(files)
+    settings = base.model_copy(
+        update={
+            "data_dir": tmp_path / "data",
+            **dict.fromkeys(FIELDS, "fake"),
+            "mail_backend": "smtp",
+        }
+    )
+    with caplog.at_level("INFO", logger="earmark.mail.smtp"):
+        backends = factory.build_backends(
+            settings, ArtifactStore(tmp_path / "data")
+        )  # sockets blocked
+    assert isinstance(backends.mailer, SmtpMailer)
+    assert backends.mailer.sender == "earmark@example.org"
+    assert backends.mailer.sender_name == "earmark"
+    assert (
+        "mail via smtp to smtp.test:587 (starttls), from domain example.org, "
+        "XOAUTH2 with a token from smtp.test"
+    ) in caplog.text
+    assert "SECRET-SENTINEL" not in caplog.text
+
+
+def test_xoauth2_bad_files_stop_the_worker(tmp_path: Path) -> None:
+    from tests.mail_file_helpers import xoauth2_settings
+
+    files = tmp_path / "files"
+    files.mkdir()
+    base = xoauth2_settings(files)
+    (files / "client-secret").chmod(0o644)
+    settings = base.model_copy(
+        update={
+            "data_dir": tmp_path / "data",
+            **dict.fromkeys(FIELDS, "fake"),
+            "mail_backend": "smtp",
+        }
+    )
+    with pytest.raises(ConfigError) as info:
+        factory.build_worker(settings)
+    assert str(files / "mail.json") in str(info.value)
+    assert "client_secret_file" in str(info.value)
+
+
 def test_build_worker_logs_mail_backend(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level("INFO", logger="earmark.pipeline.factory"):
         factory.build_worker(_fake_settings(tmp_path))

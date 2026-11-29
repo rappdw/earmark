@@ -369,7 +369,9 @@ src/earmark/
   mail/                note.py (the mail contract: note, instructions file, slug, guid, dates,
                        paragraphs), message.py (compose_mail: the MIME message and the
                        attachment cap), smtp.py (SmtpMailer, the `smtp` Mailer; check_login
-                       for doctor); step 25
+                       for doctor); step 25. net.py (socket and TLS context factories, the
+                       session Deadline), mailfile.py (the XOAUTH2 mail file and secret file),
+                       oauth.py (TokenSource: the client-credentials token client); step 38
   cli.py               `earmark` entry point
   api/                 app.py (create_app), auth.py (bearer middleware), routes.py, schemas.py
                        (responses, JobView, V1JobView), upload.py (receive_upload: the streaming
@@ -1206,9 +1208,10 @@ Step 25; exact rules in `docs/steps/25-delivery.md` sections 4 and 5.
     setting. Nothing is truncated or split.
   - **No job without `to`.** A job without `to` fails permanently.
 - **SMTP** (`mail/smtp.py` `SmtpMailer`, the `smtp` backend).
-  - **Settings.** `EARMARK_SMTP_HOST`, `EARMARK_SMTP_FROM`, `EARMARK_SMTP_USERNAME` and
+  - **Settings.** `EARMARK_SMTP_AUTH` (step 38) is `password` (the default) or `xoauth2`.
+    With `password`, `EARMARK_SMTP_HOST`, `EARMARK_SMTP_FROM`, `EARMARK_SMTP_USERNAME` and
     `EARMARK_SMTP_PASSWORD` are required. Missing ones are a `ConfigError` at startup that
-    names each of them. The builder makes no connection.
+    names each of them. With `xoauth2`, see "XOAUTH2" below. The builder makes no connection.
   - **Connection.**
     - `smtplib.SMTP` (STARTTLS, port 587 by default) or `smtplib.SMTP_SSL` (`tls`, 465),
       always constructed with the host, so `server_hostname` is set.
@@ -1228,6 +1231,39 @@ Step 25; exact rules in `docs/steps/25-delivery.md` sections 4 and 5.
     server cannot hold a stopping worker.
   - **The only private hook** is `_get_socket`, overridden to take an injected socket
     factory (the tests' stub) and to arm the watchdog.
+  - **XOAUTH2** (step 38; exact rules in `docs/steps/38-mail-xoauth2.md` sections 4 and 5).
+    - **The mail file.** `EARMARK_MAIL_CONFIG` (absolute path) and `EARMARK_MAIL_ACCOUNT`
+      name a file in the AMAP router's `mail.json` format and an account in it. It is
+      earmark's own file, never the router's. `version` must be the integer 1; earmark reads
+      `provider.smtp_host`, `smtp_port`, `smtp_security` (`implicit` is `tls`),
+      `oauth_token_url` (https), `oauth_scope` (or null), and the account's `address`,
+      `from_name`, `auth.method` (`xoauth2`), `auth.client_id` (no `:`) and
+      `auth.client_secret_file`, and ignores every other key. Setting `EARMARK_SMTP_HOST`,
+      `_PORT`, `_SECURITY`, `_USERNAME`, `_PASSWORD` or `_FROM` as well is refused at
+      settings load. Settings load reads no file: the worker's mailer builder and doctor load
+      and check both files, so `serve` needs neither. A mail file that group or others can
+      write is refused.
+    - **The secret file.** An absolute path to a regular file with no group or other
+      permissions, at most 8192 bytes of UTF-8, the secret on one line (one final `\n` or
+      `\r\n` removed; any other CR, LF or NUL, or an empty value, refused). Read at startup
+      and again at every token request. earmark never writes either file.
+    - **The token.** One client-credentials `POST` to the token URL (Basic
+      `client_id:secret`, `grant_type=client_credentials` plus `scope` when not null), over
+      `http.client` on earmark's own socket with `ssl.create_default_context()`, no
+      redirects, 30 s at most, the response capped at 64 KiB. It needs HTTP 200, a non-empty
+      printable-ASCII `access_token` and `token_type` `bearer`; `expires_in` (an integer or
+      digit string, 1–31536000) makes it reusable until 300 s before expiry, otherwise it is
+      used once. The token is kept in the worker's memory only.
+    - **The exchange.** After EHLO over TLS, `XOAUTH2` must be in the AUTH list, else a
+      permanent error before any token is requested. `AUTH XOAUTH2 <base64 of
+      user=<address>\x01auth=Bearer <token>\x01\x01>`; a 334 is answered with one empty line.
+      A 5xx refusal drops the token, and the send reconnects with a new token once; a second
+      refusal is permanent, naming the mail file and the account.
+    - **One budget.** The token requests, the session and the retry all fit in
+      `EARMARK_SMTP_TIMEOUT_S`, so the worker's stop grace still bounds a send.
+    - **From.** The account's `from_name`, when given, is the From display name (the mail
+      contract does not fix the From header). The address, envelope sender, EHLO name and
+      `Message-ID` domain are the account's `address`.
 - **Delivery state, at-least-once.**
   - **`sending`.** `mark_sending` records `sending` and the `Message-ID` before the
     conversation, and sets `resent` when the state was already `sending`.
@@ -1246,7 +1282,12 @@ Step 25; exact rules in `docs/steps/25-delivery.md` sections 4 and 5.
   - A connection error before the payload is complete is transient.
   - A disconnect after the payload with no reply is `MaybeDelivered` (transient).
   - AUTH failures: 5xx is permanent, naming `EARMARK_SMTP_USERNAME` and
-    `EARMARK_SMTP_PASSWORD`; 4xx is transient.
+    `EARMARK_SMTP_PASSWORD`; 4xx is transient. With `xoauth2`, a 5xx is retried once with a
+    new token, then permanent.
+  - The token endpoint (step 38): a network error, a timeout, 408, 429 or 5xx is transient;
+    400, 401 and 403 are permanent and name the mail file and the account; a redirect, any
+    other status and an unusable 200 response are permanent. Its response body is never
+    copied into a message.
   - A certificate that does not verify is permanent, naming `EARMARK_SMTP_HOST`.
   - **Job errors** carry the host, the phase, the reply code and the enhanced status code.
     They never carry the server's reply text, which echoes addresses: errors made from
@@ -1357,7 +1398,10 @@ Step 15; exact checks in `docs/steps/15-notify-doctor.md` sections 5.5–5.7.
   - `mail` (step 25), built through the `MAILERS` registry:
     - `warn` for `fake`;
     - `FAIL` naming the missing `EARMARK_SMTP_*` settings;
-    - otherwise `ok`, with the host, port, security, from domain and timeout.
+    - otherwise `ok`, with the host, port, security, from domain and timeout;
+    - with `xoauth2` (step 38), the builder loads and checks the mail file and the secret
+      file: `FAIL` with the file, key and rule, otherwise `ok` with the host, port, security,
+      the masked address, the account and file, the token host and the timeout.
   - `notify`.
   - `llm` (step 37): `ok` with `off` for `none`; `warn` for `fake`; for the three servers,
     built through the `SUMMARIZERS` registry, `FAIL` with the `ConfigError`, otherwise `ok`
@@ -1382,13 +1426,16 @@ Step 15; exact checks in `docs/steps/15-notify-doctor.md` sections 5.5–5.7.
     may not fit, and never sends a prompt. `skip` when the `llm` check failed;
   - `smtp` (step 25), for the `smtp` backend: `SmtpMailer.check_login` connects,
     negotiates TLS, logs in and quits. It sends no `MAIL`, `RCPT` or `DATA`, and it reports
-    the TLS version. Its timeout is the smaller of 10 s and `EARMARK_SMTP_TIMEOUT_S`.
+    the TLS version. Its timeout is the smaller of 10 s and `EARMARK_SMTP_TIMEOUT_S`. With
+    `xoauth2` (step 38) it first fetches a token, within the same timeout, and reports the
+    token's host and lifetime.
   - `api server` (step 34), last, when `EARMARK_API_URL` is set: `GET {API_URL}/healthz`,
     without the token, `ok` when it answers 200 `{"status": "ok"}`. `skip` when the `client
     mode` check failed.
 
   Doctor never publishes a notification and never sends mail. `Probes` injects the SMTP
-  socket and TLS context factories for tests.
+  socket and TLS context factories for tests, and the token request's socket factory
+  (`oauth_socket_factory`, step 38).
 - **Redaction.** Details never contain secret values, their prefixes, or their lengths.
   Endpoints appear as host labels only, and server error text goes through
   `endpoint.error_detail`. Every line is passed through `log.redact` with all `Settings`
@@ -1805,12 +1852,14 @@ shared `.env` may hold other tools' keys. `Settings` is frozen.
 | `LLM_MAX_OUTPUT_TOKENS` | `8192` | The summary's output cap (256–131072); a summary that reaches it fails |
 | `LLM_TIMEOUT_SECONDS` | `3600` | How long the worker waits for the model's whole answer; a timeout fails the job |
 | `LLM_MAX_TRANSCRIPT_CHARS` | `400000` | The longest transcript `POST /v1/summaries` accepts, in characters (1000–10000000); about a 4-hour meeting |
-| `SMTP_HOST` | unset; required for `smtp` | The SMTP submission server (a host name, no scheme) (step 25) |
-| `SMTP_PORT` | unset: `587` for `starttls`, `465` for `tls` | SMTP port |
-| `SMTP_SECURITY` | `starttls` | `starttls` (STARTTLS required; delivery fails if the server does not offer it) or `tls` (implicit TLS). There is no plaintext option |
-| `SMTP_USERNAME` | unset; required for `smtp` | Login name: printable ASCII without spaces |
-| `SMTP_PASSWORD` | unset; required for `smtp` | Login password (secret): printable ASCII, spaces allowed (app passwords), no control characters |
-| `SMTP_FROM` | unset; required for `smtp`, never defaulted | The sending address (`From` and envelope sender). Its domain is the EHLO name and the `Message-ID` domain |
+| `SMTP_AUTH` | `password` | How the `smtp` backend signs in (step 38): `password` (the `SMTP_*` settings below) or `xoauth2` (an OAuth token, with everything else from the mail file); case-insensitive |
+| `MAIL_CONFIG`, `MAIL_ACCOUNT` | unset; both required for `xoauth2`, refused with `password` | The mail file's absolute path (the AMAP router's `mail.json` format, earmark's own file) and the account's key in it (printable ASCII without spaces, at most 64 characters; never guessed). Settings load checks only these values; the worker's mailer and doctor read the files (see "Delivering") |
+| `SMTP_HOST` | unset; required for `smtp` with `password`, refused with `xoauth2` | The SMTP submission server (a host name, no scheme) (step 25) |
+| `SMTP_PORT` | unset: `587` for `starttls`, `465` for `tls`; refused with `xoauth2` | SMTP port |
+| `SMTP_SECURITY` | `starttls`; refused with `xoauth2` when set | `starttls` (STARTTLS required; delivery fails if the server does not offer it) or `tls` (implicit TLS). There is no plaintext option |
+| `SMTP_USERNAME` | unset; required for `password`, refused with `xoauth2` | Login name: printable ASCII without spaces |
+| `SMTP_PASSWORD` | unset; required for `password`, refused with `xoauth2` | Login password (secret): printable ASCII, spaces allowed (app passwords), no control characters |
+| `SMTP_FROM` | unset; required for `password`, never defaulted; refused with `xoauth2` | The sending address (`From` and envelope sender). Its domain is the EHLO name and the `Message-ID` domain. With `xoauth2` the account's `address` plays this part |
 | `SMTP_TIMEOUT_S` | `60` | Whole-session deadline and socket timeout for one delivery, at most 90 so a stopping worker finishes within its grace period |
 | `MAX_ATTACHMENT_MB` | `10` | Cap in MiB on the two attachments' raw bytes together; a job over it fails permanently |
 | `JOB_MAX_ATTEMPTS`, `JOB_LEASE_SECONDS`, `WORKER_POLL_SECONDS` | `4`, `900`, `2` | Queue behaviour |
@@ -2159,8 +2208,25 @@ and handles text they wrote.
   - **AUTH** happens only after TLS.
   - **No `socket.getfqdn()`.** The EHLO name is the From domain.
   - **No debug output.** `set_debuglevel` is never called, so smtplib prints nothing.
-  - **Bounded.** One session is bounded by `EARMARK_SMTP_TIMEOUT_S`.
+  - **Bounded.** One session is bounded by `EARMARK_SMTP_TIMEOUT_S`; with `xoauth2`, so is
+    the whole send, token requests and the one retry included (step 38).
   - **Replies are untrusted**, and only their codes are kept.
+- **The OAuth token endpoint** (step 38, `provider.oauth_token_url` in the mail file) is an
+  operator endpoint too, used only with `EARMARK_SMTP_AUTH=xoauth2`, reached by `mail/oauth.py`'s own `http.client` connection on a
+  socket earmark opens, without the address guard: its URL comes from the operator's file,
+  not from a client.
+  - **https only**, checked when the mail file is loaded, with `ssl.create_default_context()`
+    (certificate and host name verified). No redirects are followed, no proxy variables are
+    read, no cookies are kept, the response is capped at 64 KiB, and the request is bounded
+    by the session's watchdog (30 s at most).
+  - **What it is sent:** the client id and secret in the Basic header, and
+    `grant_type=client_credentials` plus the scope. Nothing else.
+  - **Its answer is untrusted**: validated (5.3 of the step plan) before use, and its body is
+    never copied into a message, log line or job error; the status code is.
+  - **The files.** The mail file chooses the token URL and the secret file, so a mail file
+    writable by group or others is refused; the secret file must have no group or other
+    permissions. In the containers only the worker mounts them, read-only, at their host
+    paths.
 - **The CLI as an API client** (step 34, `EARMARK_API_URL`). The API is the fourth operator
   endpoint, reached by `api_client.ApiClient`'s own httpx2 client, without the address guard
   (it is the operator's own service, usually on the LAN or loopback).
@@ -2232,6 +2298,12 @@ and handles text they wrote.
   characters (step 16), so a job error or log line that quotes only the topic is redacted
   too. Shorter topics are left alone because masking a common word (`earmark`) would
   corrupt every log line; doctor redacts the topic at any length.
+  - **XOAUTH2** (step 38). The client secret (read from its file), the access token and the
+    XOAUTH2 initial response are secrets too. They are not settings: they are held as
+    `SecretStr` in the worker's memory only, never written to disk, and never formatted into
+    a log line, error, job, push or doctor line (`tests/test_leaks.py` feeds marked values
+    and searches all of them). They are not in the log redactor's list, which is built
+    before the secret is read.
 
 ## Testing
 

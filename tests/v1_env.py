@@ -30,6 +30,7 @@ class CalledError(BaseException):
 
 class ForbiddenMailer:
     sender = "earmark@example.org"
+    sender_name = None
 
     def send(self, mail: OutgoingMail, /) -> None:
         raise CalledError("the mailer was called")
