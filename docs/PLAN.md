@@ -27,6 +27,10 @@ becomes a thin front end, and all model work moves to the Spark. It partly rever
 re-scope of 2026-11-23, which removed analysis, but only under `/v1` and only on a local
 model.
 
+**Added on 2026-11-29 (step 38).** The operator gave earmark its own mailbox, which signs in
+with OAuth (XOAUTH2) instead of a password. Its settings live in a mail file in the format
+the operator already uses for the AMAP router's accounts, but in a file of earmark's own.
+
 ## Status
 
 Update this table when a step passes verification. Each step is one commit titled
@@ -73,6 +77,7 @@ Update this table when a step passes verification. Each step is one commit title
 | 36 | Transcription without delivery: the /v1 API | 35 | done |
 | 37a | Summaries I: summary jobs on a fake model | 36 | done |
 | 37b | Summaries II: the local model servers | 37a | done |
+| 38 | Mail sign-in with OAuth (XOAUTH2) from a mail file | 37b | todo |
 
 Steps 01–05 are strictly sequential and end with a walking skeleton: the whole pipeline
 running end to end on fakes. After that, each step replaces one fake with a real
@@ -1893,6 +1898,147 @@ it the simpler path for the operator.
   the transcript route on a summary job, each give a clear error.
 - `DELETE` purges a summary job as it does a transcription job.
 - `contract/api-v1.md` covers the new routes and caps, and the step-36 examples still hold.
+- `make check` passes.
+
+## Step 38: Mail sign-in with OAuth (XOAUTH2) from a mail file
+
+**Goal.** The mailer can sign in with an OAuth access token (SMTP `AUTH XOAUTH2`) as well as
+with today's user name and password. The token setup lives in a mail file in the format of
+the AMAP router's `mail.json`. The file belongs to earmark alone.
+
+**Inputs (operator, 2026-11-29).** The operator created a mailbox for earmark at their mail
+provider. It authenticates with XOAUTH2, set up like the AMAP router's accounts in its
+`mail.json`, which the operator wanted earmark's config modelled on. The operator chose a
+separate file for earmark in the same format (option A of three). The other two options were
+reading the router's own file for its provider block, and plain `EARMARK_*` settings.
+
+The facts below come from the router agent (`ammp-router-local`), reading its own code at its
+released commit, 2026-11-29:
+
+- **The grant.** `auth.method: "xoauth2"` is the OAuth client-credentials grant. There is no
+  refresh token, and one in a response is ignored.
+  - One `POST` to `provider.oauth_token_url`, which must be https. It sends
+    `Authorization: Basic base64(client_id ":" client_secret)` (a `client_id` may not
+    contain `:`), `Content-Type: application/x-www-form-urlencoded` and
+    `Accept: application/json`.
+  - The body is `grant_type=client_credentials`, plus `scope=<provider.oauth_scope>` only
+    when that is not null. It has no audience, no resource, and no credentials.
+  - Timeout 30 s; response capped at 64 KiB.
+- **The response.**
+  - It needs HTTP 200.
+  - `access_token` must be a non-empty string.
+  - `token_type` must equal `bearer`, ignoring case.
+  - `expires_in` must be an integer, or a string of digits, from 1 to 31536000. If it is
+    missing or out of range, the token is used once and not kept.
+  - Every other field is ignored.
+  - The provider was seen to issue 8-hour tokens.
+- **Reuse.** A token is reused until 300 s before it expires. If the server refuses it, the
+  mailer drops it, gets a new one, reconnects and retries once. Whether issuing a new token
+  cancels an earlier one is unknown; nothing has tested it.
+- **SMTP.**
+  - EHLO, then STARTTLS and EHLO again for `starttls`, or TLS from the start for `implicit`.
+  - Check that `XOAUTH2` is in the server's AUTH list.
+  - Send `AUTH XOAUTH2` with the initial response in the same command:
+    base64(`user=<address>\x01auth=Bearer <token>\x01\x01`). `user=` is the mailbox's own
+    address, the same as the envelope sender.
+  - Answer a 334 challenge with an empty line, and treat the 535 that follows as a refusal.
+  - XOAUTH2 only, never OAUTHBEARER.
+- **The file.**
+  - The top-level `version` must be the integer 1.
+  - `provider` has `smtp_host`, `smtp_port`, `smtp_security` (`starttls` or `implicit`),
+    `oauth_token_url` and `oauth_scope`; either of the last two may be null.
+  - `accounts.<id>` has `address`, `from_name`, `auth.method`, `auth.client_id` and
+    `auth.client_secret_file`, among other keys.
+  - The format has no stability promise and has changed without the version moving. So
+    earmark checks the version, reads only the keys it needs, and ignores the rest.
+- **The secret file.**
+  - An absolute path to a regular file, with no group or other permissions (0600 or 0400).
+  - At most 8192 bytes of UTF-8, holding the bare secret on one line.
+  - One trailing `\n` or `\r\n` is removed. Any other CR, LF or NUL, or an empty value, is
+    refused.
+- **Never the router's file.** earmark's account must not be added to the router's own
+  `mail.json`. Its loader refuses unknown keys, and it validates every account's secret file
+  on every load. If earmark's account named an admitted instance, the router would also read
+  that mailbox itself.
+
+**Build.**
+
+- **Settings.**
+  - `EARMARK_SMTP_AUTH` is `password` (the default, today's login, unchanged) or `xoauth2`.
+  - `EARMARK_MAIL_CONFIG` is the mail file's absolute path, and `EARMARK_MAIL_ACCOUNT` is the
+    account's key in it. Both are required with `xoauth2`, and the account is never guessed.
+  - With `xoauth2`, the server, port, security, sender address and credentials come from the
+    file. Setting `EARMARK_SMTP_HOST`, `_PORT`, `_SECURITY`, `_USERNAME`, `_PASSWORD` or
+    `_FROM` as well is refused at load, naming the setting, so there is one source for each
+    value. `implicit` maps to earmark's `tls`.
+  - The planner checks contract 2 before using `from_name` as the From display name, and
+    leaves it out if the contract fixes the From header.
+- **Loading the file.**
+  - Settings load checks `version == 1`, the account, `auth.method == "xoauth2"`, an https
+    token URL, a `client_id` without `:`, and the secret file's path, type and mode.
+  - The secret's content is checked when it is read, with each refusal naming the file and
+    the rule, never the value.
+  - earmark never writes the mail file or the secret.
+- **The token.**
+  - Only the process that sends holds a token, in memory. Nothing about the token is written
+    to disk.
+  - The request is as above: https only, certificate checked, no redirects, the timeout and
+    the response cap.
+  - The token endpoint is configured by the operator, not supplied by a client. The planner
+    says whether the request goes through `earmark/fetch.py` or a client of its own, and
+    states the reason in the plan.
+- **Errors keep their retry intent.**
+  - A network error, a timeout or a 5xx from the token endpoint is transient.
+  - A 400 or 401 (a bad client or secret) is permanent and names the mail file and the
+    account.
+  - A server with no `XOAUTH2` is permanent.
+  - A refused token is retried once with a new token, and then is permanent with the same
+    hint.
+  - The token endpoint's response body and the SMTP server's text are never copied into a
+    job or a log; the status code and the enhanced status are.
+- **Secrets.**
+  - The client secret, the access token and the XOAUTH2 initial response are secrets, kept
+    as `SecretStr` and never logged, printed, or put in an error or a job.
+  - `CLAUDE.md`'s secret rule lists them.
+- **doctor.**
+  - Offline, it checks the mail file and the secret file and reports the masked address.
+  - `--online` fetches a token and runs the login check (EHLO, TLS, AUTH, QUIT), sending no
+    mail.
+- **Deploy.**
+  - `compose.yaml`, or the example override, mounts the mail file and the secret file
+    read-only, each at the same absolute path it has on the host, because the file names
+    the secret by its host path.
+  - The container user already has the operator's UID, so 0600 files are readable.
+- **Docs.**
+  - `docs/deploy.md` §8 gains the XOAUTH2 route: the file's shape with placeholder values,
+    the secret file's rules, and never adding earmark to the router's own `mail.json`.
+  - It also says to confirm after the switch, on the PKA host, that the router's
+    `mail status` shows earmark's mail as delivered. The router admits only mail whose
+    topmost `Authentication-Results` says `dmarc=pass` for a sender on that account's
+    `receive_from`.
+  - `.env.example`, `docs/ARCHITECTURE.md` (config and security) and the runbook's mail
+    phase cover the new settings. Placeholders only: no real address, host or token URL.
+
+**Acceptance.**
+
+- With `password`, every existing mail test passes unchanged.
+- A fake token server and a fake SMTP server, both on unix sockets, take a send end to end:
+  - a token is fetched once and reused while it is fresh, and fetched again within 300 s of
+    expiry;
+  - the AUTH line decodes to the stated initial response;
+  - a refused token is replaced and the send retried once, and a second refusal is a
+    permanent error.
+- The token response rules are tested: status, a missing or empty `access_token`,
+  `token_type`, each form of `expires_in`, the size cap, and that a redirect is not
+  followed.
+- The mail file and secret file rules are each tested, as are the conflicting settings. Each
+  refusal's message names the file, key or setting, and no message, log line, job error or
+  doctor output contains the secret, the token or the initial response (a test feeds marked
+  values and searches all of them).
+- A server without `XOAUTH2` fails before any credential is sent.
+- doctor reports the offline checks, and `--online` runs against the fakes.
+- The docs tests cover the new deploy section and settings, and the placeholder scan covers
+  the new text.
 - `make check` passes.
 
 ## Backlog
