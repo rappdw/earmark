@@ -84,6 +84,9 @@ class NewJob:
     initial_prompt: str | None = None
     language: str | None = None
     kind: JobKind = "ingest"
+    far_upload_file: str | None = None  # call: the far channel's staged file
+    far_content_sha256: str | None = None
+    harmonize: bool | None = None  # call only
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +164,23 @@ def _summary_dedupe_key(content_sha256: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _call_dedupe_key(
+    near_sha: str,
+    far_sha: str,
+    initial_prompt: str | None,
+    language: str | None,
+    harmonize: bool,
+) -> str:
+    """The first element differs from every other kind's key, and order matters: near and
+    far swapped is another request."""
+    payload = json.dumps(
+        ["call", "sha256:" + near_sha, "sha256:" + far_sha, initial_prompt, language, harmonize],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def _row_to_job(row: sqlite3.Row) -> Job:
     result_text: str | None = row["result"]
     return Job(
@@ -195,7 +215,55 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         initial_prompt=row["initial_prompt"],
         language=row["language"],
         purged_at=_opt_from_db(row["purged_at"]),
+        far_upload_file=row["far_upload_file"],
+        far_content_sha256=row["far_content_sha256"],
+        harmonize=None if row["harmonize"] is None else bool(row["harmonize"]),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class PurgeGroup:
+    """The finished jobs a DELETE of ``job`` purges together."""
+
+    job: Job
+    jobs: tuple[Job, ...]  # the named job first, then the others by seq
+    keys: frozenset[str]  # the union of their transcript_keys()
+
+
+def _purge_closure(conn: sqlite3.Connection, root: Job) -> list[Job]:
+    """The root and every finished ingest or call job that shares a transcript with it, or
+    with one of those, until nothing more is shared. The root first, then the rest by seq."""
+    members: dict[str, Job] = {root.id: root}
+    keys = set(root.transcript_keys())
+    shas = {h for h in (root.content_sha256, root.far_content_sha256) if h is not None}
+    grew = True
+    while grew:
+        grew = False
+        rows = conn.execute(
+            """
+            SELECT * FROM jobs
+            WHERE delivery = 'none' AND kind IN ('ingest', 'call')
+              AND purged_at IS NULL AND status IN ('done', 'failed', 'skipped')
+              AND (content_sha256 IN (SELECT value FROM json_each(:shas))
+                   OR far_content_sha256 IN (SELECT value FROM json_each(:shas)))
+            ORDER BY seq
+            """,
+            {"shas": json.dumps(sorted(shas))},
+        ).fetchall()
+        for row in rows:
+            if row["id"] in members:
+                continue
+            candidate = _row_to_job(row)
+            candidate_keys = candidate.transcript_keys()
+            if keys.isdisjoint(candidate_keys):
+                continue
+            members[candidate.id] = candidate
+            keys.update(candidate_keys)
+            shas.update(
+                h for h in (candidate.content_sha256, candidate.far_content_sha256) if h is not None
+            )
+            grew = True
+    return list(members.values())
 
 
 class JobStore:
@@ -251,8 +319,24 @@ class JobStore:
             delivery=new.delivery,
             initial_prompt=new.initial_prompt,
             language=new.language,
+            far_upload_file=new.far_upload_file,
+            far_content_sha256=new.far_content_sha256,
+            harmonize=new.harmonize,
         )
-        if new.kind == "summary" and new.content_sha256 is not None:
+        if (
+            new.kind == "call"
+            and new.content_sha256 is not None
+            and new.far_content_sha256 is not None
+            and new.harmonize is not None
+        ):
+            key = _call_dedupe_key(
+                new.content_sha256,
+                new.far_content_sha256,
+                new.initial_prompt,
+                new.language,
+                new.harmonize,
+            )
+        elif new.kind == "summary" and new.content_sha256 is not None:
             key = _summary_dedupe_key(new.content_sha256)
         elif new.delivery == "none" and new.content_sha256 is not None:
             key = _v1_dedupe_key(new.content_sha256, new.initial_prompt, new.language)
@@ -282,11 +366,11 @@ class JobStore:
                                   title, upload_file, upload_name, content_sha256, dedupe_key,
                                   attempts, run_after, warnings, shared_at, created_at,
                                   updated_at, utc_offset_min, delivery, initial_prompt,
-                                  language)
+                                  language, far_upload_file, far_content_sha256, harmonize)
                 VALUES (:id, :kind, 'queued', :source, :url, :to, :instructions, :title,
                         :upload_file, :upload_name, :content_sha256, :key, 0, :now, '[]',
                         :shared, :now, :now, :offset_min, :delivery, :initial_prompt,
-                        :language)
+                        :language, :far_upload_file, :far_content_sha256, :harmonize)
                 """,
                 {
                     "id": job.id,
@@ -306,6 +390,9 @@ class JobStore:
                     "delivery": new.delivery,
                     "initial_prompt": new.initial_prompt,
                     "language": new.language,
+                    "far_upload_file": new.far_upload_file,
+                    "far_content_sha256": new.far_content_sha256,
+                    "harmonize": None if new.harmonize is None else int(new.harmonize),
                 },
             )
         return Enqueued(job, True)
@@ -313,6 +400,31 @@ class JobStore:
     @staticmethod
     def _validate(new: NewJob) -> str:
         """The dedupe subject of ``new``; ValueError if it breaks the source rules."""
+        if new.kind == "call":
+            if (
+                new.delivery != "none"
+                or new.source != "upload"
+                or new.to is not None
+                or new.instructions != ""
+                or new.title is not None
+                or new.upload_name is not None
+                or new.url is not None
+                or not new.upload_file
+                or not new.content_sha256
+                or not new.far_upload_file
+                or not new.far_content_sha256
+                or new.harmonize is None
+            ):
+                raise ValueError(
+                    "a call job is a delivery-free upload of two channels with "
+                    "content_sha256, far_content_sha256 and harmonize, and no recipient, "
+                    "instructions, title, name or url"
+                )
+            return "sha256:" + new.content_sha256
+        if new.far_upload_file is not None or new.far_content_sha256 is not None:
+            raise ValueError("only a call job has a far channel")
+        if new.harmonize is not None:
+            raise ValueError("only a call job has harmonize")
         if new.kind == "summary":
             if (
                 new.delivery != "none"
@@ -365,10 +477,32 @@ class JobStore:
             raise ValueError("only an upload job has upload_file")
         return new.url
 
-    def mark_purged(self, job_id: str) -> list[Job]:
-        """Mark a finished /v1 job, and every finished one sharing its transcript, purged.
+    def purge_group(self, job_id: str) -> PurgeGroup:
+        """Read-only: the finished jobs that a purge of ``job_id`` would take with it.
 
-        A summary job is purged alone.
+        Raises JobNotFoundError (unknown, mail job, bad id) and JobActiveError (queued or
+        running). A summary or an already purged job is a group of that job alone.
+        """
+        if _JOB_ID_RE.fullmatch(job_id) is None:
+            raise JobNotFoundError(job_id)
+        with self._db.connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None or row["delivery"] != "none":
+                raise JobNotFoundError(job_id)
+            job = _row_to_job(row)
+            if job.status in ("queued", "running"):
+                raise JobActiveError(job)
+            if job.purged_at is not None or job.kind == "summary":
+                return PurgeGroup(job, (job,), frozenset())
+            members = _purge_closure(conn, job)
+        keys = frozenset(k for m in members for k in m.transcript_keys())
+        return PurgeGroup(job, tuple(members), keys)
+
+    def mark_purged(self, job_id: str) -> list[Job]:
+        """Mark a finished /v1 job, and every finished one sharing its transcripts, purged.
+
+        Sharing is followed transitively (a call has two transcripts). A summary job is purged
+        alone.
 
         Raises JobNotFoundError for an unknown or mail job and JobActiveError while the job
         is queued or running. Returns the named job first, then the others by seq.
@@ -397,16 +531,16 @@ class JobStore:
                     {"now": now, "id": job_id},
                 ).fetchall()
             else:
+                ids = [m.id for m in _purge_closure(conn, job)]
                 rows = conn.execute(
                     """
                     UPDATE jobs
                     SET purged_at = :now, initial_prompt = NULL,
                         dedupe_key = 'purged:' || id, updated_at = :now
-                    WHERE delivery = 'none' AND dedupe_key = :key
-                      AND status IN ('done', 'failed', 'skipped') AND purged_at IS NULL
+                    WHERE id IN (SELECT value FROM json_each(:ids))
                     RETURNING *
                     """,
-                    {"now": now, "key": row["dedupe_key"]},
+                    {"now": now, "ids": json.dumps(ids)},
                 ).fetchall()
         ordered = sorted(rows, key=lambda r: (r["id"] != job_id, r["seq"]))
         return [_row_to_job(r) for r in ordered]
@@ -691,15 +825,17 @@ class JobStore:
         return None if row is None else _row_to_job(row)
 
     def active_upload_files(self) -> set[str]:
-        """The staged file names of queued and running upload jobs."""
+        """The staged file names of queued and running upload jobs (both of a call)."""
         with self._db.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT upload_file FROM jobs
+                SELECT upload_file, far_upload_file FROM jobs
                 WHERE upload_file IS NOT NULL AND status IN ('queued', 'running')
                 """
             ).fetchall()
-        return {str(r["upload_file"]) for r in rows}
+        names = {str(r["upload_file"]) for r in rows}
+        names.update(str(r["far_upload_file"]) for r in rows if r["far_upload_file"] is not None)
+        return names
 
     def running_job_ids(self) -> set[str]:
         with self._db.connect() as conn:

@@ -15,6 +15,15 @@ from typing import Final
 from pydantic import ValidationError
 
 from earmark.artifacts import ArtifactStore
+from earmark.calls import (
+    NO_SPEECH_WARNING,
+    PEAK_WINDOW_S,
+    call_channels,
+    decide_skips,
+    harmonize,
+    merge_channels,
+    peak_dbfs,
+)
 from earmark.errors import (
     EarmarkError,
     MaybeDelivered,
@@ -26,6 +35,9 @@ from earmark.jobs import Claim, JobStore, LeaseLostError
 from earmark.log import redact, scrub_urls
 from earmark.mail.message import DEFAULT_MAX_ATTACHMENT_BYTES, compose_mail
 from earmark.models import (
+    CallChannel,
+    CallChannels,
+    ChannelResult,
     Clock,
     Episode,
     Job,
@@ -48,6 +60,8 @@ from earmark.summarize.base import (
     NOT_CONFIGURED,
     check_result,
 )
+from earmark.transcribe.base import NoSpeechError, UnusableAudioError
+from earmark.transcribe.levels import METER_MISSING
 from earmark.transcripts import episode_for_job
 from earmark.youtube.links import video_id_from_canonical
 
@@ -118,11 +132,13 @@ class Pipeline:
         job = claim.job
         state = _RunState()
         try:
-            result: JobResult | None = None  # None for a summary job
+            result: JobResult | None = None  # None for a summary job; a call sets its own
             outgoing: tuple[OutgoingMail, JobResult] | None = None
             with interruptible():
                 if job.kind == "summary":
                     self._summarize(claim)
+                elif job.kind == "call":
+                    result = self._call(claim)
                 else:
                     transcript = self._stage_work(claim, state)
                     result = JobResult(
@@ -285,6 +301,134 @@ class Pipeline:
             raise PermanentError("transcriber returned a transcript for another episode")
         self._warn(job.id, transcript.warnings)
         return transcript
+
+    def _call(self, claim: Claim) -> JobResult:
+        """Measure both channels, skip a dead one, transcribe the rest; nothing is merged here
+        (the transcript reader merges and harmonizes per request)."""
+        job = claim.job
+        started = time.monotonic()
+        self._jobs.set_stage(claim, "resolve")
+        inputs = call_channels(job)
+        paths: dict[CallChannel, Path] = {}
+        for item in inputs:
+            path = self._staging.upload_path(item.upload_file)
+            if not path.is_file():
+                raise PermanentError(
+                    f"the uploaded {item.channel} audio is missing; upload it again"
+                )
+            if sha256_file(path) != item.content_sha256:
+                raise PermanentError(
+                    f"the uploaded {item.channel} audio changed after it was received"
+                )
+            paths[item.channel] = path
+        self._jobs.set_stage(claim, "transcribe")
+        meter = self._b.meter
+        if meter is None:
+            raise PermanentError(METER_MISSING)
+        options = job.decode_options()
+        if options is None:  # unreachable: a call job always has decode options
+            raise PermanentError("a call job without decode options")
+        dbfs: dict[CallChannel, float | None] = {}
+        for item in inputs:
+            try:
+                peak = meter.peak(paths[item.channel], PEAK_WINDOW_S)
+            except UnusableAudioError as exc:
+                raise UnusableAudioError(f"{item.channel} channel: {exc.message}") from exc
+            dbfs[item.channel] = peak_dbfs(peak)
+        skips = decide_skips(dbfs["near"], dbfs["far"])
+        reasons: dict[CallChannel, str | None] = {"near": skips.near, "far": skips.far}
+
+        transcripts: dict[CallChannel, Transcript] = {}
+        results: dict[CallChannel, ChannelResult] = {}
+        no_speech: list[tuple[CallChannel, NoSpeechError]] = []
+        for item in inputs:
+            channel = item.channel
+            peak_db = dbfs[channel]
+            seen = "no signal" if peak_db is None else f"peak {peak_db:.1f} dBFS"
+            reason = reasons[channel]
+            if reason is not None:
+                results[channel] = ChannelResult(
+                    status="skipped",
+                    reason=reason,
+                    peak_dbfs=peak_db,
+                    language=None,
+                    duration_s=None,
+                )
+                logger.info("job %s: %s channel: %s, skipped", job.id, channel, seen)
+                continue
+            episode = audio_episode(job, item.content_sha256)
+            transcriber = self._b.transcriber
+            transcript = transcriber.cached(episode, options)
+            was_cached = transcript is not None
+            try:
+                if transcript is None:
+                    transcript = transcriber.transcribe(episode, paths[channel], options)
+            except UnusableAudioError as exc:
+                raise UnusableAudioError(f"{channel} channel: {exc.message}") from exc
+            except NoSpeechError as exc:
+                no_speech.append((channel, exc))
+                results[channel] = ChannelResult(
+                    status="transcribed",
+                    reason=None,
+                    peak_dbfs=peak_db,
+                    language=None,
+                    duration_s=None,
+                    no_speech=True,
+                )
+                self._warn(job.id, [NO_SPEECH_WARNING.format(channel=channel)])
+                logger.info(
+                    "job %s: %s channel: %s, transcribed, no speech found", job.id, channel, seen
+                )
+                continue
+            if transcript.episode_key != episode.key:
+                raise PermanentError("transcriber returned a transcript for another episode")
+            transcripts[channel] = transcript
+            self._warn(job.id, transcript.warnings)
+            results[channel] = ChannelResult(
+                status="transcribed",
+                reason=None,
+                peak_dbfs=peak_db,
+                language=transcript.language,
+                duration_s=transcript.duration_s,
+            )
+            logger.info(
+                "job %s: %s channel: %s, transcribed%s",
+                job.id,
+                channel,
+                seen,
+                " (cached)" if was_cached else "",
+            )
+        if not transcripts:
+            channel, first = no_speech[0]
+            raise NoSpeechError(f"{channel} channel: {first.message}") from first
+
+        durations = [t.duration_s for t in transcripts.values()]
+        if job.language is not None:
+            language: str | None = job.language
+        else:
+            found = {t.language for t in transcripts.values()}
+            language = found.pop() if len(found) == 1 else None
+        near_t, far_t = transcripts.get("near"), transcripts.get("far")
+        merged = merge_channels(near_t.segments if near_t else (), far_t.segments if far_t else ())
+        dropped = 0
+        if job.harmonize:
+            merged, dropped = harmonize(merged)
+        near_n = sum(1 for s in merged if s.channel == "near")
+        logger.info(
+            "job %s: call merged: %d segments (%d near, %d far), harmonize %s, %d dropped, %.1f s",
+            job.id,
+            len(merged),
+            near_n,
+            len(merged) - near_n,
+            "on" if job.harmonize else "off",
+            dropped,
+            time.monotonic() - started,
+        )
+        return JobResult(
+            duration_s=max(durations),
+            language=language,
+            channels=CallChannels(near=results["near"], far=results["far"]),
+        )
 
     def _summarize(self, claim: Claim) -> None:
         """One model call on the staged input; the summary is written only if it is whole."""

@@ -40,6 +40,13 @@ def _fsync_dir(directory: Path) -> None:
             os.close(fd)
 
 
+def upload_files(job: Job) -> tuple[str, ...]:
+    """The staged upload names a job owns: ``(upload_file,)`` or, for a call, ``(upload_file,
+    far_upload_file)``; ``()`` when none."""
+    names = (job.upload_file, job.far_upload_file)
+    return tuple(name for name in names if name is not None)
+
+
 @dataclass(frozen=True, slots=True)
 class StagedUpload:
     name: str  # "<upload_id>.<ext>", matches UploadFileName
@@ -195,8 +202,9 @@ class Staging:
     def release(self, job: Job) -> None:
         """Delete the staged audio of a job that reached a terminal state. Never raises."""
         try:
-            if job.source == "upload" and job.upload_file is not None:
-                self.remove_upload(job.upload_file)
+            if job.source == "upload":
+                for name in upload_files(job):
+                    self.remove_upload(name)
             elif job.source in ("url", "youtube"):
                 self.clear_download(job.id)
         except (OSError, ValueError) as exc:

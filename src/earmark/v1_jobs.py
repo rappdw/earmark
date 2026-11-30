@@ -12,10 +12,21 @@ from typing import Final, Literal
 from pydantic import BaseModel, ConfigDict
 
 from earmark.artifacts import ArtifactStore
+from earmark.calls import NO_SPEECH_WARNING as NO_SPEECH_WARNING
+from earmark.calls import call_channels, call_text, harmonize, merge_channels
 from earmark.errors import PermanentError
 from earmark.jobs import JobActiveError, JobNotFoundError, JobStore
-from earmark.models import MAX_SUMMARY_INSTRUCTIONS_CHARS, Job, JobId, decode_key
-from earmark.staging import Staging
+from earmark.models import (
+    MAX_SUMMARY_INSTRUCTIONS_CHARS,
+    CallChannel,
+    ChannelStatus,
+    Job,
+    JobId,
+    Segment,
+    content_key,
+    decode_key,
+)
+from earmark.staging import Staging, upload_files
 from earmark.transcripts import (
     JSON_MEDIA_TYPE,
     NOT_YET,
@@ -40,6 +51,13 @@ V1_ONLY_MULTIPART: Final = (
     "named 'file'"
 )
 DELETE_FAILED: Final = "could not delete the transcript files; try again"
+CALL_ONLY_MULTIPART: Final = (
+    "send a multipart form (Content-Type: multipart/form-data) with the audio in fields "
+    "named 'near' and 'far'"
+)
+NOT_A_SUMMARY_CALL: Final = (
+    "this job is a call; fetch its transcript from /v1/jobs/{job_id}/transcript"
+)
 
 SUMMARIES_OFF: Final = "summaries are not configured on this server (EARMARK_LLM_BACKEND)"
 SUMMARY_ONLY_JSON: Final = (
@@ -108,6 +126,51 @@ class V1SegmentView(BaseModel):
     text: str
 
 
+class V1CallSegmentView(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    start: float
+    end: float
+    text: str
+    channel: CallChannel
+
+
+class V1ChannelView(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: ChannelStatus
+    reason: str | None
+    language: str | None
+    duration_s: float | None
+    peak_dbfs: float | None
+
+
+class V1ChannelsView(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    near: V1ChannelView
+    far: V1ChannelView
+
+
+class V1HarmonizeView(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: bool
+    dropped: int
+
+
+class V1CallTranscriptView(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    job_id: JobId
+    language: str | None
+    duration_s: float
+    segments: tuple[V1CallSegmentView, ...]
+    warnings: tuple[str, ...]
+    channels: V1ChannelsView
+    harmonize: V1HarmonizeView
+
+
 class V1TranscriptView(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -133,12 +196,8 @@ def _dkey(job: Job) -> str:
     return decode_key(job.content_sha256, options)
 
 
-def read_v1_transcript(
-    job: Job, artifacts: ArtifactStore, fmt: V1TranscriptFormat
-) -> TranscriptFile:
-    """The transcript of a delivery-free job. Raises TranscriptUnavailable."""
-    if job.kind == "summary":
-        raise TranscriptUnavailable("not_ready", NOT_A_TRANSCRIPTION)
+def _check_readable(job: Job) -> None:
+    """The states in which a delivery-free job has no transcript yet or any more."""
     if job.purged_at is not None:
         raise TranscriptUnavailable("gone", PURGED)
     if job.status in ("queued", "running"):
@@ -151,6 +210,84 @@ def read_v1_transcript(
         raise TranscriptUnavailable("not_ready", V1_FAILED)
     if job.status == "skipped":
         raise TranscriptUnavailable("not_ready", SKIPPED)
+
+
+def read_call_transcript(
+    job: Job, artifacts: ArtifactStore, fmt: V1TranscriptFormat
+) -> TranscriptFile:
+    """The merged transcript of a call job, computed from its two channel transcripts.
+
+    Writes nothing and logs nothing. Raises TranscriptUnavailable.
+    """
+    _check_readable(job)
+    options = job.decode_options()
+    result = job.result
+    if options is None or result is None or result.channels is None:
+        raise TranscriptUnavailable("unreadable", V1_UNREADABLE)
+    results = {"near": result.channels.near, "far": result.channels.far}
+    segments: dict[str, tuple[Segment, ...]] = {"near": (), "far": ()}
+    warnings: list[str] = []
+    for item in call_channels(job):
+        channel = results[item.channel]
+        if channel.status != "transcribed" or channel.no_speech:
+            continue
+        try:
+            transcript = artifacts.read_decoded(
+                decode_key(item.content_sha256, options), content_key(item.content_sha256)
+            )
+        except (PermanentError, OSError):
+            raise TranscriptUnavailable("unreadable", V1_UNREADABLE) from None
+        if transcript is None:
+            raise TranscriptUnavailable("gone", V1_GONE)
+        segments[item.channel] = transcript.segments
+        warnings.extend(w for w in transcript.warnings if w not in warnings)
+    warnings.extend(
+        NO_SPEECH_WARNING.format(channel=name)
+        for name in ("near", "far")
+        if results[name].no_speech
+    )
+    merged = merge_channels(segments["near"], segments["far"])
+    dropped = 0
+    if job.harmonize:
+        merged, dropped = harmonize(merged)
+    if fmt == "text":
+        return TranscriptFile("text", call_text(merged).encode("utf-8"), TEXT_MEDIA_TYPE, None)
+
+    def channel_view(name: str) -> V1ChannelView:
+        item = results[name]
+        return V1ChannelView(
+            status=item.status,
+            reason=item.reason,
+            language=item.language,
+            duration_s=item.duration_s,
+            peak_dbfs=item.peak_dbfs,
+        )
+
+    view = V1CallTranscriptView(
+        job_id=job.id,
+        language=result.language,
+        duration_s=result.duration_s,
+        segments=tuple(
+            V1CallSegmentView(start=s.start, end=s.end, text=s.text, channel=s.channel)
+            for s in merged
+        ),
+        warnings=tuple(warnings),
+        channels=V1ChannelsView(near=channel_view("near"), far=channel_view("far")),
+        harmonize=V1HarmonizeView(enabled=bool(job.harmonize), dropped=dropped),
+    )
+    data = (view.model_dump_json(indent=2) + "\n").encode("utf-8")
+    return TranscriptFile("json", data, JSON_MEDIA_TYPE, None)
+
+
+def read_v1_transcript(
+    job: Job, artifacts: ArtifactStore, fmt: V1TranscriptFormat
+) -> TranscriptFile:
+    """The transcript of a delivery-free job. Raises TranscriptUnavailable."""
+    if job.kind == "call":
+        return read_call_transcript(job, artifacts, fmt)
+    if job.kind == "summary":
+        raise TranscriptUnavailable("not_ready", NOT_A_TRANSCRIPTION)
+    _check_readable(job)
     dkey = _dkey(job)
     if not artifacts.has_decoded(dkey):
         raise TranscriptUnavailable("gone", V1_GONE)
@@ -186,6 +323,8 @@ def read_v1_summary(job: Job, artifacts: ArtifactStore) -> bytes:
 
     Writes nothing and logs nothing. The first matching state decides.
     """
+    if job.kind == "call":
+        raise TranscriptUnavailable("not_ready", NOT_A_SUMMARY_CALL)
     if job.kind != "summary":
         raise TranscriptUnavailable("not_ready", NOT_A_SUMMARY)
     if job.purged_at is not None:
@@ -239,17 +378,25 @@ def purge_job(store: JobStore, artifacts: ArtifactStore, staging: Staging, job_i
         raise JobActiveError(job)
     if job.kind == "summary":
         return purge_summary_job(store, artifacts, staging, job)
-    removed = artifacts.remove_decoded(_dkey(job))
-    if job.upload_file is not None:
-        staging.remove_upload(job.upload_file)
+    group = store.purge_group(job_id)
+    removed = 0
+    for key in sorted(group.keys):
+        removed += artifacts.remove_decoded(key)
+    for name in upload_files(job):
+        staging.remove_upload(name)
     purged = store.mark_purged(job_id)
-    for other in purged[1:]:
-        if other.upload_file is None:
-            continue
+    # A job that finished between the two calls may share more transcripts.
+    for key in sorted({k for j in purged for k in j.transcript_keys()} - group.keys):
         try:
-            staging.remove_upload(other.upload_file)
+            removed += artifacts.remove_decoded(key)
         except OSError as exc:
-            logger.warning("could not delete a staged upload: %s", type(exc).__name__)
+            logger.warning("could not delete a transcript: %s", type(exc).__name__)
+    for other in purged[1:]:
+        for name in upload_files(other):
+            try:
+                staging.remove_upload(name)
+            except OSError as exc:
+                logger.warning("could not delete a staged upload: %s", type(exc).__name__)
     if not store.checkpoint():
         logger.debug("the database checkpoint after a purge was busy")
     logger.info("job %s purged (%d job(s), %d file(s) removed)", job_id, len(purged), removed)

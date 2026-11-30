@@ -350,7 +350,7 @@ def test_fresh_database_identity(tmp_path: Path) -> None:
     path = tmp_path / "earmark.db"
     db = open_database(path)
     assert db.identity() == (APPLICATION_ID, SCHEMA_VERSION)
-    assert SCHEMA_VERSION == 6
+    assert SCHEMA_VERSION == 7
     with db.connect() as conn:
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert names == {"jobs"}
@@ -573,10 +573,10 @@ def test_migration_0004_keeps_active_dedupe(tmp_path: Path) -> None:
         _insert_row(conn, "c" * 32, "youtube", status="done", dedupe_key="same")
 
 
-def test_schema_version_is_6() -> None:
-    assert SCHEMA_VERSION == 6
-    assert MIGRATIONS[-1].name == "0006_summaries"
-    assert MIGRATIONS[-2].name == "0005_v1"
+def test_schema_version_is_7() -> None:
+    assert SCHEMA_VERSION == 7
+    assert MIGRATIONS[-1].name == "0007_calls"
+    assert MIGRATIONS[-2].name == "0006_summaries"
 
 
 # -- step 36 ------------------------------------------------------------------------------------
@@ -722,12 +722,17 @@ def test_migration_0006_keeps_rows(tmp_path: Path) -> None:
         before.close()
     assert len(rows_before) == 3
     db = open_database(path)
-    assert db.schema_version() == SCHEMA_VERSION == 6
+    assert db.schema_version() == SCHEMA_VERSION == 7
     with db.connect() as conn:
         rows_after = [tuple(r) for r in conn.execute(_V5_SELECT_ORDERED)]
         assert rows_after == rows_before
         names = [r["name"] for r in conn.execute("PRAGMA table_info(jobs)")]
-        assert names == [c.strip() for c in _V5_COLUMNS.split(",")]
+        assert names == [
+            *(c.strip() for c in _V5_COLUMNS.split(",")),
+            "far_upload_file",
+            "far_content_sha256",
+            "harmonize",
+        ]
         _insert_row(
             conn,
             "d" * 32,
@@ -743,7 +748,7 @@ def test_migration_0006_keeps_rows(tmp_path: Path) -> None:
         assert conn.execute("SELECT kind FROM jobs WHERE id = ?", ("d" * 32,)).fetchone()[0] == (
             "summary"
         )
-    assert db.identity() == (APPLICATION_ID, 6)
+    assert db.identity() == (APPLICATION_ID, 7)
 
 
 def test_migration_0006_keeps_active_dedupe(tmp_path: Path) -> None:

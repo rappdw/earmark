@@ -354,7 +354,11 @@ src/earmark/
                        terminal state, startup sweeps (step 24)
   v1_jobs.py           the delivery-free jobs of /v1: v1_job, read_v1_transcript (the JSON and
                        text views), purge_job; light imports (step 36); read_v1_summary,
-                       SummaryLimits and the summary messages (step 37)
+                       SummaryLimits and the summary messages (step 37); read_call_transcript
+                       and the call views, purge by transcript keys (step 39)
+  calls.py             two-channel calls, pure and standard library only: peak_dbfs,
+                       decide_skips (the silence skip), norm_text and harmonize (earshot's
+                       rule), merge_channels, call_text, call_channels (step 39)
   sanitize.py          untrusted text to file names and YAML, fit_chars, and the frontmatter
                        emitter; standard library only (step 22)
   endpoint.py          host_label, error_detail: shared by the operator-endpoint clients
@@ -375,8 +379,10 @@ src/earmark/
   cli.py               `earmark` entry point
   api/                 app.py (create_app), auth.py (bearer middleware), routes.py, schemas.py
                        (responses, JobView, V1JobView), upload.py (receive_upload: the streaming
-                       multipart reader; step 24), v1.py (build_v1_router, the /v1 routes,
-                       included by build_router; step 36)
+                       multipart reader; step 24; receive_files for several file fields,
+                       step 39), v1.py (build_v1_router, the /v1 routes, included by
+                       build_router; step 36; POST /v1/calls, GET /v1/whoami and
+                       API_V1_VERSION, step 39)
   pipeline/
     stages.py          stage Protocols, Backends (the six stage implementations)
     runner.py          Pipeline: runs one claimed job, maps exceptions to job outcomes
@@ -390,7 +396,9 @@ src/earmark/
                        `faster_whisper` engine, step 08), remote.py (the `remote` engine:
                        OpenAI-compatible /v1/audio/transcriptions client, step 09),
                        compat.py (known-incompatible extra versions from package
-                       metadata, light; step 19)
+                       metadata, light; step 19), levels.py (PyAvLevelMeter, the real
+                       LevelMeter: a call channel's peak through PyAV, imported only
+                       inside peak; pyav_available; step 39)
   summarize/           base.py (messages, check_result; light, the runner imports it),
                        options.py (LlmOptions, ollama_model_ref; light, the API checks the
                        settings with it at startup), http.py (LocalNetworkBackend,
@@ -492,7 +500,11 @@ to job text.
   newline); it is the content of `transcript.txt`.
 - `JobResult`: `duration_s` (required), the transcript's duration (step 22), and
   `language: str | None = None`, the transcript's language (step 36; older rows load
-  without it).
+  without it). Step 39 adds `channels: CallChannels | None = None` for a call: a
+  `ChannelResult` for `near` and for `far` (`status` `transcribed` or `skipped`, `reason`,
+  `peak_dbfs`, `language`, `duration_s`, `no_speech`). A call's `duration_s` is its longer
+  channel, and its `language` is the requested one, else the one language all channels with
+  speech agree on, else `None`.
 - **`/v1` request models** (step 36).
   - `V1UploadFields`, the text fields of `POST /v1/transcriptions`:
     - `initial_prompt`: stripped; empty becomes `None`; at most `MAX_INITIAL_PROMPT_CHARS`
@@ -506,6 +518,13 @@ to job text.
     `sha256(json ["v1", content_sha256, initial_prompt, language])`. It names the job's
     transcript directory, `transcripts/<decode_key>/`, so the same bytes with the same
     options share one transcript and other options get another.
+  - `CallFields` (step 39), the text fields of `POST /v1/calls`: `V1UploadFields` plus
+    `harmonize: bool = True`, parsed from `true` or `false` in any case (stripped), anything
+    else `harmonize must be 'true' or 'false'`. `CALL_FILE_FIELDS = ("near", "far")`.
+  - `Job.transcript_keys()` (step 39): the decode keys of the cached transcripts a `/v1` job
+    reads, one for a transcription, near's and far's for a call, none for a mail job or a
+    summary. The runner, the call transcript reader and the purge all go through it, so a
+    change to what keys a cache (step 40's owner) is made in one place.
 - **Summary models** (step 37). `SummaryFields`, the JSON body of `POST /v1/summaries`
   (`transcript` and `instructions`, both non-blank and kept verbatim; instructions at most
   `MAX_SUMMARY_INSTRUCTIONS_CHARS`, 20 000; the transcript's cap is the setting
@@ -545,6 +564,11 @@ to job text.
     `upload_file` the staged input (`<32 hex>.json`) and `content_sha256` its hash, and no
     decode options; `decode_options()` is `None`. `/v1` names the kinds `transcription` and
     `summary` (`v1_kind`).
+  - **Step 39: call jobs** have `kind = call` (`/v1` kind `call`), `delivery = none`,
+    `source = upload`, `upload_file` and `content_sha256` for `near`, and the new fields
+    `far_upload_file`, `far_content_sha256` and `harmonize: bool` (all three `None` on every
+    other kind), with the decode options of a transcription (migration `0007_calls`, a table
+    rebuild for the `kind` check).
   - **Per source:**
     - `apple_podcasts`: `url` is the canonical episode URL, so `Episode.url` is canonical
       too.
@@ -625,6 +649,10 @@ class Summarizer(Protocol):  # step 37
     def max_output_tokens(self) -> int: ...
 
     def summarize(self, request: SummaryInput, /) -> SummaryResult: ...
+
+
+class LevelMeter(Protocol):  # step 39
+    def peak(self, audio: Path, max_seconds: float, /) -> float: ...  # max |sample|, 0..1
 ```
 
 `Notifier` receives the job in its terminal state. `OutgoingMail` (a frozen dataclass in
@@ -648,6 +676,14 @@ attachment file names.
   (see "Transcribing"), and the episode must be an upload or URL episode (a `sha256:` guid);
   otherwise `PermanentError`. `options=None` is the mail path, byte for byte as before.
 - `Resolver.resolve` is called only for `apple_podcasts` jobs, so nothing else reaches it.
+- `LevelMeter.peak` (step 39) returns the largest absolute sample over the first
+  `max_seconds` of a file as decoded for transcription: faster-whisper's recipe, PyAV resampled
+  to s16 mono 16 kHz, divided by 32768. It raises `UnusableAudioError` for a file that is not
+  decodable audio or has no samples. `Backends.meter` is chosen by `EARMARK_ASR_BACKEND`
+  (`factory.METERS`): `FakeLevelMeter` (16-bit mono WAV through the standard library's
+  `wave`) for `fake`, `PyAvLevelMeter` for `faster_whisper` and `remote`. Without PyAV (the
+  `transcribe` extra) a call job fails permanently, and `build_worker` warns at startup. Only
+  the runner calls it, for call jobs.
 
 Every stage has a fake in `fakes.py` that records each call (`calls`), can be told to
 raise (`fail_next(exc, times)`), and, for the cache-aware stages (fetch, transcribe),
@@ -690,7 +726,7 @@ Rules every backend follows:
 Step 05; exact signatures in `docs/steps/05-worker.md`.
 
 - **Backends.** `Backends` (in `stages.py`) holds the stages (resolver, fetcher,
-  youtube, transcriber, mailer, notifier, and since step 37 summarizer); `notifier` is `None`
+  youtube, transcriber, mailer, notifier, since step 37 summarizer, and since step 39 meter); `notifier` is `None`
   when its backend is `none`, and `summarizer` when `LLM_BACKEND` is `none` (its default). `factory.build_backends` is the
   only code that constructs backends: one registry per setting maps a backend name to a
   builder, and a name with no builder is a `ConfigError` naming the variable, raised
@@ -761,6 +797,20 @@ Step 05; exact signatures in `docs/steps/05-worker.md`.
   The call runs inside the interruptible window. The heartbeat keeps the lease through it:
   socket I/O releases the GIL (measured in step 37: a ticking thread's longest pause was
   0.064 s while the main thread waited on a 3 s answer).
+- **Call jobs** (`kind = call`, step 39; exact rules in `docs/steps/39-v1-calls.md` 4.6):
+  1. `resolve`: both staged files must exist and match their hashes (permanent otherwise,
+     naming the channel).
+  2. stage `transcribe`: `meter.peak(path, 300)` for near, then far, always (a cache hit too);
+     `calls.decide_skips` on the peaks rounded to 0.1 dBFS: a channel at or below -70.0 is
+     skipped only when the other is above. A decode failure on either channel fails the job.
+  3. Each kept channel, near then far, in this one job: `transcriber.cached(audio_episode(job,
+     sha), job.decode_options())`, else `transcribe`, the same transcript a `/v1`
+     transcription of that audio makes. A skipped channel never reaches the transcriber. A
+     `NoSpeechError` leaves that channel transcribed with no segments and a warning; with no
+     speech in any channel the job fails.
+  4. `complete` with `JobResult(duration_s, language, channels)`. The merge and harmonize are
+     not stored: `read_call_transcript` computes them from the two channel transcripts on
+     every fetch, so `harmonize` never re-transcribes. `finish` releases both staged files.
 - **Retention** (step 24). `Pipeline.finish(job, episode)` releases the staging files of an
   upload (`uploads/<upload_file>`), a direct URL or a YouTube video (`downloads/<job_id>.*`),
   then notifies.
@@ -1500,6 +1550,9 @@ they cannot be guessed or enumerated through `GET /jobs/{id}`.
     return that job.
   - **Summary jobs** (step 37) use `sha256(json ["summary", "sha256:<hex of the input file>"])`,
     a two-element list, with the same lookup.
+  - **Call jobs** (step 39) use `sha256(json ["call", "sha256:<near hex>", "sha256:<far hex>",
+    initial_prompt, language, harmonize])`, with the same lookup. Near and far swapped is
+    another request.
 - **Purge** (step 36). `mark_purged(job_id)` takes a finished delivery-free job and, in one
   `BEGIN IMMEDIATE`, sets `purged_at`, clears `initial_prompt` and replaces `dedupe_key` with
   `purged:<id>` on it and on every other finished delivery-free job with the same dedupe key
@@ -1509,13 +1562,21 @@ they cannot be guessed or enumerated through `GET /jobs/{id}`.
   `checkpoint()` (`PRAGMA wal_checkpoint(TRUNCATE)`, best effort) follows a purge, so the prompt
   does not linger in the database's freed space or its write-ahead log. A summary job (step 37)
   is purged alone: its files are its own, so no sibling is marked.
+  - **By transcript keys** (step 39). The jobs sharing a transcript are found through
+    `Job.transcript_keys()`, not the dedupe key: starting from the named job, every finished,
+    unpurged transcription or call whose keys meet the keys found so far joins, until a pass
+    adds nothing (candidates are queried by content hash, near or far, and filtered in
+    Python). For transcriptions alone this is exactly the old dedupe-key group. A call's keys
+    are both channels', skipped or not. `purge_group(job_id)` computes the same set read-only,
+    so `v1_jobs.purge_job` can delete the files first.
   - **Normalisation.** `to` is normalised and `instructions` stripped before the key is
     computed.
   - **Content.** The same bytes as an upload and as a URL are different requests, because a
     URL's bytes are unknown until the worker downloads them. They still share one
     transcript through the content key.
-- **Staging queries** (step 24). `active_upload_files()` returns the `upload_file` of the
-  queued and running jobs, which the API's startup sweep keeps. `running_job_ids()` is
+- **Staging queries** (step 24). `active_upload_files()` returns the `upload_file` (and, for a
+  call, the `far_upload_file`; step 39) of the queued and running jobs, which the API's startup
+  sweep keeps. `running_job_ids()` is
   used by the worker's.
 - **Warnings.** `add_warning(job_id, message)` appends unless the same text is already
   there, and works on terminal jobs (notifier failures are recorded after `done`).
@@ -1563,6 +1624,11 @@ Step 22; exact rules in `docs/steps/22-rescope-remove.md` section 4.2.
   did (same 34 columns in the same order, every row copied by an explicit column list, the
   three indexes recreated) with `kind` allowing `summary`. An image from before step 37
   refuses the database as newer than it supports.
+- Step 39 appended `0007_calls`, so `SCHEMA_VERSION` is 7. It rebuilds `jobs` the same way
+  (every row copied by an explicit column list, the three indexes recreated) with `kind`
+  allowing `call` and three new nullable columns: `far_upload_file`, `far_content_sha256`
+  and `harmonize` (`INTEGER`, `CHECK IN (0, 1)`). Older rows get `NULL`. An image from before
+  step 39 refuses the database as newer than it supports.
 - The lineage is marked by `PRAGMA application_id = 0x45524D4B` (`b"ERMK"`), stamped in
   the same transaction that creates `jobs`.
 - `identity_error(path, application_id, user_version)` decides:
@@ -1591,7 +1657,7 @@ Step 22; exact rules in `docs/steps/22-rescope-remove.md` section 4.2.
 
 ```
 $EARMARK_DATA_DIR/               a local filesystem: WAL needs shared memory (no NFS/SMB)
-  earmark.db                    jobs (application id ERMK, schema 6); WAL mode, secure_delete
+  earmark.db                    jobs (application id ERMK, schema 7); WAL mode, secure_delete
   outbox/<job_id>.eml           only with EARMARK_MAIL_BACKEND=fake: the message the fake
                                 mailer "sent" (0o600; step 25)
   uploads/                      staging.Staging, owned by the API (mode 0o700; step 24)
@@ -1600,6 +1666,7 @@ $EARMARK_DATA_DIR/               a local filesystem: WAL needs shared memory (no
                                 API's startup sweep when no queued or running job names it
     <upload_id>.json            a summary job's input, transcript and instructions (0o600;
                                 step 37), with the same lifetime
+                                (a call job owns two received uploads, near and far; step 39)
   downloads/                    staging.Staging, owned by the worker (step 24)
     <job_id>.<ext>              a direct URL's or YouTube video's audio for one job; deleted when
                                 the job ends
@@ -1655,7 +1722,9 @@ input. A `sqlite3.Error` is 503 with `Retry-After`. Details in `docs/steps/04-ap
 | `GET /v1/jobs/{id}/transcript` | `?format=json` (the default) or `text`. 404; 409 not yet, failed, skipped; 410 purged or gone; 422 an unknown format; 500 unreadable. |
 | `DELETE /v1/jobs/{id}` | Purges a finished delivery-free job, a transcription or a summary: 200 `V1JobView` with `purged_at`, repeatable. 404; 409 queued or running. |
 | `POST /v1/summaries` | Step 37. JSON `{transcript, instructions}` only; 202 `{job_id, status}` with `Location`. 401; 413 a body over 12 × the caps; 415 not JSON; 422 any other field, a missing or blank field, instructions over 20 000 characters, a transcript over `EARMARK_LLM_MAX_TRANSCRIPT_CHARS`; 503 when `EARMARK_LLM_BACKEND` is `none`. |
-| `GET /v1/jobs/{id}/summary` | Step 37. `{job_id, model, text, warnings}`. 404; 409 not yet, failed, or a transcription job; 410 purged or gone; 500 unreadable. The transcript route answers 409 for a summary job. |
+| `GET /v1/jobs/{id}/summary` | Step 37. `{job_id, model, text, warnings}`. 404; 409 not yet, failed, or a transcription or call job; 410 purged or gone; 500 unreadable. The transcript route answers 409 for a summary job. |
+| `POST /v1/calls` | Step 39, `contract/api-v1.md` §13 to §15. `multipart/form-data` only: the files `near` and `far`, each exactly once and each at most `EARMARK_MAX_UPLOAD_MB`, plus the optional text fields `initial_prompt`, `language` and `harmonize` (`true`/`false`, default `true`). 202 `{job_id, status}` with `Location`. 401, 413, 415 (not multipart, or a file that is not audio), 422 (any other field, a missing or repeated file, an empty file, a bad value). The transcript route serves a call's merged transcript with `channel`, `channels` and `harmonize`. |
+| `GET /v1/whoami` | Step 39. `{label, api_version}`: `operator` and `"1.2"`. Creates nothing and touches no job. 401 for a bad token. |
 | `GET`, `HEAD /healthz` | Liveness, no auth, `{"status": "ok"}`. |
 
 **`POST /transcriptions`** (step 24; exact rules in `docs/steps/24-transcription-requests.md`
@@ -1759,10 +1828,22 @@ and the same messages.
 **The `/v1` API** (step 36; exact rules in `docs/steps/36-v1-api.md` sections 4 and 5; the
 client-facing text is `contract/api-v1.md`, pinned by hash).
 
-- **Two kinds** (step 37). `V1JobView` has `kind`, `transcription` or `summary`; a summary's
-  `language` and `duration_s` are `null`. Each kind's result route answers 409 for the other
-  kind, naming the right route, and the unversioned transcript route answers 409 for a
-  summary. `JobView` carries the internal `kind` (`ingest`, `summary`).
+- **Three kinds** (step 37; `call` since step 39). `V1JobView` has `kind`, `transcription`,
+  `summary` or `call`; a summary's `language` and `duration_s` are `null`. Each kind's result
+  route answers 409 for the other kinds, naming the right route, and the unversioned
+  transcript route answers 409 for a summary. `JobView` carries the internal `kind`
+  (`ingest`, `summary`, `call`).
+- **Calls** (step 39; exact rules in `docs/steps/39-v1-calls.md`). `api.upload.receive_files`
+  reads both files with the step 24 reader's rules (pending data carries its writer, because
+  one chunk can end `near` and start `far`; the body limit is twice the file cap plus 128
+  KiB), then `CallFields`, then `Intake.submit_call`, which logs `enqueued job <id>: call of
+  <n> and <m> bytes, harmonize on|off, no delivery (created=…)`. `read_call_transcript` reads
+  each transcribed channel's `transcripts/<decode_key>/transcript.json`, merges by (`start`,
+  `end`, near before far), applies `calls.harmonize` when on, and serves the JSON view (with
+  `channel`, `channels`, `harmonize`) or `[HH:MM:SS] near: text` lines. It writes nothing.
+- **`whoami`** (step 39). The bearer middleware puts the token's label in the request scope
+  (`scope["state"]`, which uvicorn and the test client copy per request); `GET /v1/whoami`
+  answers it with `API_V1_VERSION`. Step 40 sets other labels there.
 - **Summaries** (step 37; `contract/api-v1.md` §3, §7, §8). The handler checks, in order: off
   (503, before the body), JSON (415), the byte cap (413), `SummaryFields` (422), the
   transcript's character cap (422); then `Intake.submit_summary` stages the canonical input
@@ -1785,9 +1866,11 @@ client-facing text is `contract/api-v1.md`, pinned by hash).
   `text` is `transcript.txt`. Both UTF-8 with `Cache-Control: no-store`. It reads the job row
   and `transcripts/<decode_key>/` only, and writes nothing.
 - **Purge** (`v1_jobs.purge_job`, `DELETE`). Files first, then the row: it unlinks the
-  job's `transcripts/<decode_key>/` files (never `rmtree`, never through a symlink) and any
-  staged upload, then `mark_purged` (see "Jobs"), then removes the staged uploads of the
-  siblings it purged, then checkpoints the WAL. A failure before the row is written leaves the
+  `transcripts/<decode_key>/` files of every key in `purge_group` (never `rmtree`, never
+  through a symlink) and any staged upload, then `mark_purged` (see "Jobs"), then removes the
+  files of any key that a job finished in between brought, and the staged uploads of the
+  siblings it purged, then checkpoints the WAL. A call's keys are both channels', and the
+  sharing is followed transitively (step 39). A failure before the row is written leaves the
   job unpurged (500), so a retry works. The transcript is shared by every job with the same
   audio and options, so purging one purges it for all the finished ones; a queued or running
   one is left alone and writes its own. There is no cancel.
@@ -2056,8 +2139,9 @@ and handles text they wrote.
   transcript, the instructions or the output, and the server's error text is never copied
   (`tests/test_leaks.py` feeds marked values, including a server that echoes its input). The
   model server keeps whatever it keeps in its own logs; `docs/deploy.md` section 21 says so.
-- **Leak rules for `/v1`** (step 36), tested in `tests/test_leaks.py` with marked values fed
-  through submit, run, fetch and purge:
+- **Leak rules for `/v1`** (step 36; call jobs since step 39, whose logs carry ids, sizes,
+  peaks, skip reasons, drop counts and timings; `whoami` logs nothing and returns no secret),
+  tested in `tests/test_leaks.py` with marked values fed through submit, run, fetch and purge:
   - no log line carries the upload's file name, the `initial_prompt` or transcript text; the
     lines carry job ids, sizes, timings, status and earmark's error messages;
   - the file name is never stored; the prompt is stored only in the job row, until a purge,

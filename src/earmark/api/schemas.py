@@ -132,6 +132,11 @@ def v1_job_view(job: Job) -> V1JobView:
     )
 
 
+class V1Whoami(ApiModel):
+    label: str
+    api_version: str
+
+
 class JobList(ApiModel):
     jobs: tuple[JobView, ...]
 

@@ -15,7 +15,7 @@ API for programs such as earshot (`contract/api-v1.md`, step 36). AMAP, outside 
 `docs/ARCHITECTURE.md` "System" has the parts, the seams, the definition of done and the
 repo layout. The service files nothing; the PKA files, through the receiving skill.
 
-The service today (after step 38): a request is an Apple Podcasts episode link, a YouTube
+The service today (after step 39): a request is an Apple Podcasts episode link, a YouTube
 video link, a direct audio URL, or an uploaded file, with a destination address and instructions. The worker
 resolves or downloads the audio, transcribes it, caches the transcript, emails the
 transcript note and the instructions to the destination as two Markdown attachments (signing
@@ -24,7 +24,9 @@ sends an ntfy push. A `/v1` summary request (step 37) sends a transcript and ins
 local model server on the Spark and keeps the result for its client; no cloud model, no mail,
 no push. On the Spark the worker runs the GPU image (`Dockerfile.gpu`, step 26),
 which builds CTranslate2 with CUDA. A `/v1` upload is transcribed and kept for its client,
-with no mail and no push.
+with no mail and no push. A `/v1` call (step 39) is the two channels of a call recording,
+transcribed one after the other, with a silent channel skipped and the near copies of remote
+speech dropped from the merged transcript; `GET /v1/whoami` checks a token.
 
 ## Status
 

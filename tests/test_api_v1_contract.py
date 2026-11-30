@@ -9,6 +9,7 @@ import pytest
 from earmark.api import upload
 from earmark.api.app import STORE_UNAVAILABLE_DETAIL
 from earmark.api.auth import UNAUTHORIZED_DETAIL
+from earmark.api.v1 import API_V1_VERSION
 from earmark.fetch import MIB, limit_text
 from earmark.models import (
     MAX_INITIAL_PROMPT_CHARS,
@@ -18,8 +19,10 @@ from earmark.models import (
 from earmark.summarize.base import CONTEXT_PREFIX, NOT_CONFIGURED
 from earmark.transcripts import JOB_NOT_FOUND, NOT_YET, NOT_YET_AT_STAGE, SKIPPED
 from earmark.v1_jobs import (
+    CALL_ONLY_MULTIPART,
     DELETE_FAILED,
     NOT_A_SUMMARY,
+    NOT_A_SUMMARY_CALL,
     NOT_A_TRANSCRIPTION,
     PURGED,
     STILL_ACTIVE,
@@ -41,12 +44,18 @@ from earmark.v1_jobs import (
     V1_ONLY_MULTIPART,
     V1_UNREADABLE,
 )
-from tests.api_v1_examples import EXAMPLE_NAMES, STEP36_EXAMPLES, build_examples
+from tests.api_v1_examples import (
+    EXAMPLE_NAMES,
+    STEP36_EXAMPLES,
+    STEP37_EXAMPLES,
+    build_examples,
+)
 from tests.doc_helpers import between_markers, read_doc
 from tests.test_docs import _assert_placeholders
 
 # Version 1.0 (step 36) was 6823155ddaee3f08f01abb72735a7f3390f9a987a8ab619cf891dc9f3fab419d.
-API_V1_SHA256 = "89126dfad44ce1aa159548aa9226c3edac474f3c23c37d74c0afddb155ce9669"
+# Version 1.1 (step 37) was 89126dfad44ce1aa159548aa9226c3edac474f3c23c37d74c0afddb155ce9669.
+API_V1_SHA256 = "1a14de4af55ee21d324d6952901d902d218250399e32a1e25966c35aa3a8e8fe"
 
 
 def _block() -> str:
@@ -76,7 +85,7 @@ def examples(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
 @pytest.mark.parametrize("name", EXAMPLE_NAMES)
 def test_api_v1_example_matches(name: str, examples: dict[str, str]) -> None:
     kind, body = _example(name)
-    if name == "transcript-text":
+    if name in ("transcript-text", "call-transcript-text"):
         assert kind == "text"
         assert body + "\n" == examples[name]
     else:
@@ -113,6 +122,13 @@ def _code_messages() -> set[str]:
         upload.NOT_AUDIO,
         upload.UNKNOWN_FIELD.format(name="<name>", allowed=allowed),
         upload.ONE_FILE,
+        upload.ONE_FILE_NAMED.format(name="<name>"),
+        upload.UNKNOWN_FIELD.format(
+            name="<name>", allowed="near, far, initial_prompt, language, harmonize"
+        ),
+        CALL_ONLY_MULTIPART,
+        NOT_A_SUMMARY_CALL,
+        "harmonize must be 'true' or 'false'",
         upload.EMPTY_FILE,
         upload.MALFORMED,
         upload.NO_BOUNDARY,
@@ -183,6 +199,18 @@ def test_api_v1_error_statuses() -> None:
     assert by_detail[SUMMARY_GONE] == 410
     assert by_detail[SUMMARY_UNREADABLE] == 500
     assert by_detail[SUMMARY_DELETE_FAILED] == 500
+    assert by_detail[CALL_ONLY_MULTIPART] == 415
+    assert by_detail[NOT_A_SUMMARY_CALL] == 409
+    assert by_detail[upload.ONE_FILE_NAMED.format(name="<name>")] == 422
+    assert by_detail["harmonize must be 'true' or 'false'"] == 422
+    assert (
+        by_detail[
+            upload.UNKNOWN_FIELD.format(
+                name="<name>", allowed="near, far, initial_prompt, language, harmonize"
+            )
+        ]
+        == 422
+    )
 
 
 def test_api_v1_languages_listed() -> None:
@@ -213,7 +241,7 @@ def test_api_v1_contract_placeholders_only() -> None:
 
 
 def _section(number: int) -> str:
-    block = _block()
+    block = "\n" + _block()
     start = block.index(f"\n## {number}. ")
     following = re.search(rf"\n## {number + 1}\. ", block)
     assert following is not None
@@ -229,15 +257,16 @@ def test_api_v1_summary_failures_stated() -> None:
 
 
 def test_api_v1_revisions_listed() -> None:
-    text = re.sub(r"\s+", " ", _block().split("\n## 13. ")[1])
+    text = re.sub(r"\s+", " ", _block().split("\n## 17. ")[1])
     assert "**1.0** (step 36" in text
     assert "**1.1** (step 37" in text
+    assert "**1.2** (step 39" in text
     assert "Additive" in text
 
 
 def test_api_v1_sections_are_numbered_in_order() -> None:
     numbers = [int(n) for n in re.findall(r"^## (\d+)\. ", _block(), re.MULTILINE)]
-    assert numbers == list(range(1, 14))
+    assert numbers == list(range(1, 18))
 
 
 def test_api_v1_step36_examples_still_hold(examples: dict[str, str]) -> None:
@@ -258,3 +287,76 @@ def test_api_v1_step36_examples_still_hold(examples: dict[str, str]) -> None:
         old, new = frozen, json.loads(current)
         assert set(new) - set(old) <= {"kind"}, name
         assert {k: new[k] for k in old} == old, name
+
+
+def test_api_v1_step37_examples_still_hold(examples: dict[str, str]) -> None:
+    assert set(STEP37_EXAMPLES) == {
+        "accepted",
+        "job-queued",
+        "job-done",
+        "transcript-json",
+        "transcript-text",
+        "deleted",
+        "error",
+        "summary-accepted",
+        "summary-error",
+        "summary-job-done",
+        "summary",
+    }
+    for name, frozen in STEP37_EXAMPLES.items():
+        current = examples[name]
+        if name == "transcript-text":
+            assert current == frozen
+        else:
+            assert json.loads(current) == frozen, name
+
+
+def test_api_v1_version_stated() -> None:
+    block = _block()
+    assert "This is version 1 of the API" in block
+    intro = read_doc("contract/api-v1.md").split("<!-- api-v1:begin -->")[0]
+    assert "Version 1.2 (step 39" in re.sub(r"\s+", " ", intro)
+    assert API_V1_VERSION == "1.2"
+    _, whoami = _example("whoami")
+    assert json.loads(whoami)["api_version"] == API_V1_VERSION
+    assert f'`"{API_V1_VERSION}"`' in block
+
+
+def _flat(number: int) -> str:
+    return re.sub(r"\s+", " ", _section(number))
+
+
+def test_api_v1_calls_rules_stated() -> None:
+    rules = _flat(14)
+    for needle in (
+        "-70.0 dBFS",
+        "300 s",
+        "silent (no signal)",
+        "silent (peak -91.0 dB)",
+        "0.5",
+        "0.8",
+        "NFKC",
+        "casefold()",
+        "isalnum()",
+        "SequenceMatcher",
+        "tests/fixtures/calls/harmonize.json",
+        "cb48664528fca496e508ee32fa6029d16e72a9f6c3cb10056646e5a037829eb5",
+    ):
+        assert needle in rules, needle
+    assert "EARMARK_MAX_UPLOAD_MB" in _flat(13)
+    assert "swapped" in _flat(13)
+    assert "near before far" in _flat(15) or "`near` before `far`" in _flat(15)
+    assert "[HH:MM:SS] near: text" in _flat(15)
+
+
+def test_api_v1_calls_fixture_hash_matches_the_file() -> None:
+    from pathlib import Path
+
+    fixture = Path(__file__).parent / "fixtures" / "calls" / "harmonize.json"
+    assert hashlib.sha256(fixture.read_bytes()).hexdigest() in _flat(14)
+
+
+def test_api_v1_healthz_stays_open() -> None:
+    text = _flat(1)
+    assert "/healthz" in text
+    assert "needs no token" in text

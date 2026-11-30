@@ -741,8 +741,10 @@ def test_routes_are_exactly_the_kept_ones(store: JobStore, tmp_path: Path) -> No
         ("/v1/jobs/{job_id}", frozenset({"DELETE"})),
         ("/v1/summaries", frozenset({"POST"})),
         ("/v1/jobs/{job_id}/summary", frozenset({"GET"})),
+        ("/v1/calls", frozenset({"POST"})),
+        ("/v1/whoami", frozenset({"GET"})),
     }
-    assert len(router.routes) == 11
+    assert len(router.routes) == 13
 
 
 def test_create_app_refuses_v010_database(settings: Settings, tmp_path: Path) -> None:

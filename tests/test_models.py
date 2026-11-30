@@ -18,6 +18,9 @@ from earmark.models import (
     MAX_URL_CHARS,
     REQUEST_ERROR_TYPES,
     WHISPER_LANGUAGES,
+    CallChannels,
+    CallFields,
+    ChannelResult,
     DecodeOptions,
     Episode,
     EpisodeRef,
@@ -134,6 +137,43 @@ CASES: list[Model] = [
     JobResult(duration_s=0.0),
     JobResult(duration_s=3600.5),
     JobResult(duration_s=1.0, language="en"),
+    JobResult(
+        duration_s=2.0,
+        channels=CallChannels(
+            near=ChannelResult(
+                status="skipped",
+                reason="silent (no signal)",
+                peak_dbfs=None,
+                language=None,
+                duration_s=None,
+            ),
+            far=ChannelResult(
+                status="transcribed", reason=None, peak_dbfs=-12.0, language="en", duration_s=2.0
+            ),
+        ),
+    ),
+    CallChannels(
+        near=ChannelResult(
+            status="skipped",
+            reason="silent (peak -80.8 dB)",
+            peak_dbfs=-80.8,
+            language=None,
+            duration_s=None,
+        ),
+        far=ChannelResult(
+            status="transcribed", reason=None, peak_dbfs=-12.0, language="de", duration_s=9.0
+        ),
+    ),
+    ChannelResult(
+        status="transcribed",
+        reason=None,
+        peak_dbfs=-6.0,
+        language=None,
+        duration_s=None,
+        no_speech=True,
+    ),
+    CallFields(),
+    CallFields(initial_prompt="Alice", language="en", harmonize=False),
     DecodeOptions(),
     DecodeOptions(initial_prompt="Alice", language="en"),
     V1UploadFields(),
@@ -319,7 +359,7 @@ def test_job_kind_requirements() -> None:
     base: dict[str, Any] = _minimal_job().model_dump(mode="json")
     with pytest.raises(ValidationError, match="requires url"):
         Job.model_validate(base | {"url": None})
-    assert typing.get_args(JobKind) == ("ingest", "summary")
+    assert typing.get_args(JobKind) == ("ingest", "summary", "call")
 
 
 def test_source_values() -> None:
@@ -460,6 +500,7 @@ def test_request_timestamp_out_of_range() -> None:
 
 def test_request_error_types_registry() -> None:
     assert sorted(REQUEST_ERROR_TYPES) == [
+        "harmonize_invalid",
         "initial_prompt_too_long",
         "instructions_empty",
         "instructions_too_long",
@@ -823,3 +864,26 @@ def test_job_summary_rules() -> None:
             Job.model_validate(base | change)
     with pytest.raises(ValidationError):
         Job.model_validate(base | {"to": TO})  # the delivery-free rules still apply
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", " True ", "false", "False\n"])
+def test_call_fields_harmonize_accepts_true_and_false(value: str) -> None:
+    assert CallFields.model_validate(
+        {"harmonize": value}
+    ).harmonize is value.strip().lower().startswith("t")
+
+
+@pytest.mark.parametrize("value", ["", "1", "0", "yes", "no", "on", "t", "truee", None, 7, 2.5])
+def test_call_fields_harmonize_refuses_everything_else(value: object) -> None:
+    with pytest.raises(ValidationError, match="harmonize must be 'true' or 'false'"):
+        CallFields.model_validate({"harmonize": value})
+
+
+def test_call_fields_default_and_inherited_rules() -> None:
+    fields = CallFields.model_validate({})
+    assert (fields.harmonize, fields.initial_prompt, fields.language) == (True, None, None)
+    assert CallFields(language=" DE ", initial_prompt="  names ").language == "de"
+    with pytest.raises(ValidationError, match="initial_prompt is too long"):
+        CallFields(initial_prompt="x" * (MAX_INITIAL_PROMPT_CHARS + 1))
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        CallFields.model_validate({"to": "x"})

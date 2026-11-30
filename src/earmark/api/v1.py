@@ -14,16 +14,26 @@ from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from earmark.api.schemas import V1Accepted, V1JobView, v1_job_view
-from earmark.api.upload import UploadRejected, log_rejection, receive_upload
+from earmark.api.auth import UNAUTHORIZED_DETAIL, WWW_AUTHENTICATE, token_label
+from earmark.api.schemas import V1Accepted, V1JobView, V1Whoami, v1_job_view
+from earmark.api.upload import UploadRejected, log_rejection, receive_files, receive_upload
 from earmark.artifacts import ArtifactStore
 from earmark.fetch import limit_text, media_type
 from earmark.jobs import Enqueued, JobActiveError, JobNotFoundError
-from earmark.models import SUMMARY_FIELDS, V1_FORM_FIELDS, SummaryFields, V1UploadFields
-from earmark.staging import Staging
+from earmark.models import (
+    CALL_FILE_FIELDS,
+    CALL_FORM_FIELDS,
+    SUMMARY_FIELDS,
+    V1_FORM_FIELDS,
+    CallFields,
+    SummaryFields,
+    V1UploadFields,
+)
+from earmark.staging import StagedUpload, Staging
 from earmark.submission import Intake
 from earmark.transcripts import JOB_NOT_FOUND, JSON_MEDIA_TYPE, TranscriptUnavailable
 from earmark.v1_jobs import (
+    CALL_ONLY_MULTIPART,
     STILL_ACTIVE,
     SUMMARIES_OFF,
     SUMMARY_BODY_TOO_LARGE,
@@ -42,6 +52,7 @@ from earmark.v1_jobs import (
 
 logger = logging.getLogger(__name__)
 
+API_V1_VERSION: Final = "1.2"
 _UNAVAILABLE_STATUS: Final = {"not_ready": 409, "gone": 410, "unreadable": 500}
 _NO_STORE: Final = {"Cache-Control": "no-store"}
 
@@ -130,6 +141,69 @@ def add_v1_routes(
             status_code=202,
             headers={"Location": f"/v1/jobs/{job.id}"},
         )
+
+    async def submit_call(request: Request) -> Enqueued:
+        try:
+            received = await receive_files(
+                request.headers,
+                request.stream(),
+                staging,
+                max_file_bytes=max_upload_bytes,
+                file_fields=CALL_FILE_FIELDS,
+                text_fields=CALL_FORM_FIELDS,
+            )
+        except UploadRejected as exc:
+            log_rejection(exc)
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+        committed: list[StagedUpload] = []
+        try:
+            try:
+                fields = CallFields.model_validate(received.fields)
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=_validation_detail(exc, (*CALL_FILE_FIELDS, *CALL_FORM_FIELDS)),
+                ) from None
+            near = await run_in_threadpool(received.writers["near"].commit)
+            committed.append(near)
+            far = await run_in_threadpool(received.writers["far"].commit)
+            committed.append(far)
+        except BaseException:
+            for writer in received.writers.values():
+                await run_in_threadpool(writer.abort)
+            for staged in committed:
+                await run_in_threadpool(staging.release_staged, staged)
+            raise
+        return await run_in_threadpool(intake.submit_call, fields, near, far)
+
+    @router.post("/v1/calls", status_code=202)
+    async def calls(request: Request) -> Response:
+        if media_type(request.headers.get("content-type")) != "multipart/form-data":
+            raise HTTPException(status_code=415, detail=CALL_ONLY_MULTIPART)
+        try:
+            enqueued = await submit_call(request)
+        except ClientDisconnect:
+            logger.info("client disconnected during the request")
+            return Response(status_code=400)  # nobody is listening
+        job = enqueued.job
+        body = V1Accepted(job_id=job.id, status=job.status)
+        return JSONResponse(
+            body.model_dump(mode="json"),
+            status_code=202,
+            headers={"Location": f"/v1/jobs/{job.id}"},
+        )
+
+    @router.get("/v1/whoami")
+    def whoami(request: Request) -> JSONResponse:
+        label = token_label(request)
+        if label is None:  # unreachable behind the middleware
+            raise HTTPException(
+                status_code=401,
+                detail=UNAUTHORIZED_DETAIL,
+                headers={"WWW-Authenticate": WWW_AUTHENTICATE},
+            )
+        body = V1Whoami(label=label, api_version=API_V1_VERSION)
+        return JSONResponse(body.model_dump(mode="json"), headers=_NO_STORE)
 
     async def read_summary_body(request: Request, limits: SummaryLimits) -> SummaryFields:
         limit = limits.max_body_bytes

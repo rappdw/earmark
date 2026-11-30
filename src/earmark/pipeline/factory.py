@@ -15,6 +15,7 @@ from earmark.config import ConfigError, Settings, env_var
 from earmark.fakes import (
     FAKE_SENDER,
     FakeAudioFetcher,
+    FakeLevelMeter,
     FakeMailer,
     FakeNotifier,
     FakeResolver,
@@ -28,6 +29,7 @@ from earmark.pipeline.runner import Pipeline
 from earmark.pipeline.stages import (
     AudioFetcher,
     Backends,
+    LevelMeter,
     Mailer,
     Notifier,
     Resolver,
@@ -37,6 +39,7 @@ from earmark.pipeline.stages import (
 )
 from earmark.pipeline.worker import Worker, heartbeat_interval
 from earmark.staging import Staging
+from earmark.transcribe.levels import pyav_available
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +84,12 @@ def _remote_transcriber(ctx: BuildContext) -> Transcriber:
     return build_remote_transcriber(ctx.settings, ctx.artifacts)
 
 
+def _pyav_meter(ctx: BuildContext) -> LevelMeter:
+    from earmark.transcribe.levels import PyAvLevelMeter
+
+    return PyAvLevelMeter()
+
+
 def _smtp_mailer(ctx: BuildContext) -> Mailer:
     from earmark.mail.smtp import build_smtp_mailer
 
@@ -115,6 +124,11 @@ TRANSCRIBERS: Final[Mapping[str, Builder[Transcriber]]] = {
     "fake": lambda ctx: FakeTranscriber(ctx.artifacts),
     "faster_whisper": _faster_whisper_transcriber,
     "remote": _remote_transcriber,
+}
+METERS: Final[Mapping[str, Builder[LevelMeter]]] = {
+    "fake": lambda ctx: FakeLevelMeter(),
+    "faster_whisper": _pyav_meter,
+    "remote": _pyav_meter,
 }
 MAILERS: Final[Mapping[str, Builder[Mailer]]] = {
     "fake": lambda ctx: FakeMailer(
@@ -183,7 +197,17 @@ def build_backends(
         mailer=mailer(ctx),
         notifier=notifier(ctx),
         summarizer=summarizer(ctx),
+        meter=METERS[settings.asr_backend](ctx),
     )
+
+
+def warn_if_no_meter(settings: Settings) -> None:
+    """Call jobs need PyAV (the transcribe extra) to measure a channel; say so at startup."""
+    if settings.asr_backend != "fake" and not pyav_available():
+        logger.warning(
+            "PyAV (the transcribe extra) is not installed: "
+            "call jobs (POST /v1/calls) will fail on this worker"
+        )
 
 
 def build_resolver(settings: Settings, *, clock: Clock = utc_now) -> Resolver:
@@ -201,6 +225,7 @@ def build_worker(
 ) -> Worker:
     artifacts = ArtifactStore(settings.data_dir)
     backends = build_backends(settings, artifacts, clock=clock)
+    warn_if_no_meter(settings)
     jobs = jobs or open_job_store(settings, clock=clock)
     staging = Staging(settings.data_dir)
     # A crashed job is still "running" here, so its partial download is kept for the retry.

@@ -18,6 +18,7 @@ from earmark.fakes import (
     FakeTranscriber,
     FakeYoutubeSource,
 )
+from earmark.models import utc_now
 from earmark.pipeline import factory
 from tests.factories import TO, new_podcast_job
 
@@ -130,6 +131,67 @@ def test_pipeline_modules_import_light() -> None:
         "heavy = {'fastapi', 'starlette', 'uvicorn', 'httpx2', 'faster_whisper', 'onnxruntime',\n"
         "         'numpy', 'yt_dlp', 'yt_dlp_ejs'}\n"
         "print(sorted(m for m in sys.modules if m.split('.')[0] in heavy))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert proc.stdout.strip() == "[]"
+
+
+def test_meters_cover_every_asr_backend() -> None:
+    assert set(factory.METERS) == set(typing.get_args(config.AsrBackend))
+
+
+def test_factory_builds_the_meter_of_each_backend(tmp_path: Path) -> None:
+    from earmark.fakes import FakeLevelMeter
+    from earmark.transcribe.levels import PyAvLevelMeter
+
+    artifacts = ArtifactStore(tmp_path / "data")
+    fake = factory.build_backends(_fake_settings(tmp_path), artifacts)
+    assert isinstance(fake.meter, FakeLevelMeter)
+    ctx = factory.BuildContext(
+        settings=_fake_settings(tmp_path),
+        artifacts=artifacts,
+        clock=utc_now,
+    )
+    assert isinstance(factory.METERS["faster_whisper"](ctx), PyAvLevelMeter)
+    assert isinstance(factory.METERS["remote"](ctx), PyAvLevelMeter)
+
+
+def test_worker_warns_without_pyav(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    warning = (
+        "PyAV (the transcribe extra) is not installed: "
+        "call jobs (POST /v1/calls) will fail on this worker"
+    )
+    for available, backend, expected in (
+        (False, "faster_whisper", True),
+        (False, "remote", True),
+        (False, "fake", False),
+        (True, "faster_whisper", False),
+    ):
+        monkeypatch.setattr(factory, "pyav_available", lambda available=available: available)
+        settings = _fake_settings(tmp_path, asr_backend=backend)
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="earmark.pipeline.factory"):
+            factory.warn_if_no_meter(settings)
+        assert (warning in caplog.text) is expected, (available, backend)
+
+
+def test_build_worker_warns_without_pyav(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(factory, "pyav_available", lambda: False)
+    settings = _fake_settings(tmp_path, asr_backend="remote", asr_base_url="http://127.0.0.1:9/v1")
+    with caplog.at_level("WARNING", logger="earmark.pipeline.factory"):
+        factory.build_worker(settings)
+    assert "call jobs (POST /v1/calls) will fail on this worker" in caplog.text
+
+
+def test_pipeline_modules_do_not_import_pyav() -> None:
+    code = (
+        "import sys\n"
+        "import earmark.pipeline.runner, earmark.pipeline.factory, earmark.transcribe.levels\n"
+        "print(sorted(m for m in sys.modules if m.split('.')[0] in {'av', 'numpy'}))\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert proc.stdout.strip() == "[]"

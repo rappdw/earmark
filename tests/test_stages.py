@@ -5,6 +5,7 @@ from mypy import api
 from earmark.artifacts import ArtifactStore
 from earmark.fakes import (
     FakeAudioFetcher,
+    FakeLevelMeter,
     FakeMailer,
     FakeNotifier,
     FakeResolver,
@@ -15,6 +16,7 @@ from earmark.fakes import (
 from earmark.mail.smtp import SmtpMailer
 from earmark.pipeline.stages import (
     AudioFetcher,
+    LevelMeter,
     Mailer,
     Notifier,
     Resolver,
@@ -121,6 +123,15 @@ def test_protocol_mismatch_fails_mypy(tmp_path: Path) -> None:
     assert "[assignment]" in error_lines[bad_f]
     assert "[assignment]" in error_lines[bad_t]
     assert good not in error_lines
+
+
+def test_meters_satisfy_the_protocol() -> None:
+    from earmark.transcribe.levels import PyAvLevelMeter
+
+    # Checked by mypy: the assignments fail the type check unless both meters fit.
+    fake: LevelMeter = FakeLevelMeter()
+    real: LevelMeter = PyAvLevelMeter()
+    assert fake is not real
 
 
 def test_summarizers_satisfy_the_protocol() -> None:

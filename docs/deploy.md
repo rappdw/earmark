@@ -905,8 +905,9 @@ grep -nE '^(EARMARK_(LLM|VAULT|OBSIDIAN|STORE|INDEX|EMBED|TZ)|ANTHROPIC|VAULT_PA
 - **Upgrade** with `git pull`, `docker compose build` (the GPU image rebuilds CTranslate2,
   so it takes long), and `docker compose up -d`. Migrations run on start. After a rebuild,
   repeat smoke steps 2 and 4 (section 7.3).
-- **The database moves to schema 6** the first time this version starts (the `summary` job
-  kind of step 37, after schema 5's `/v1` columns and schema 4's `youtube` source). An older
+- **The database moves to schema 7** the first time this version starts (the `call` job
+  kind and its columns of step 39, after schema 6's `summary` job kind of step 37, schema 5's
+  `/v1` columns and schema 4's `youtube` source). An older
   image then refuses the database as newer than it supports, so back up `earmark.db` (and
   its `-wal` and `-shm` files, with earmark stopped) before upgrading. A
   native install that skips `--extra youtube` on upgrade must add it, or set
@@ -1196,11 +1197,50 @@ every chunk, which suits a long meeting with names to get right. Section 7 cover
 `DELETE /v1/jobs/<job_id>` unlinks the job's transcript files and any staged upload, and
 clears the stored `initial_prompt`. It refuses a queued or running job (409; there is no
 cancel) and can be repeated. The transcript is shared by every job with the same audio and
-options, so deleting one deletes it for all the finished ones. What remains is the job's row:
+options, so deleting one deletes it for all the finished ones. A call has two transcripts, one
+for each channel, and the rule applies to each: deleting a call also deletes every finished
+job that shares either of them, and in turn every job sharing a transcript of those. What remains is the job's row:
 id, status, times, language, duration and a hash of the audio. The database overwrites freed
 space and truncates its log after a delete, but this is deletion, not shredding: filesystem
 blocks and backups of `EARMARK_DATA_DIR` are outside earmark's reach, and a remote ASR server
 keeps whatever it keeps.
+
+### 20.7 A two-channel call
+
+`POST /v1/calls` takes the two channels of a call recording, `near` (your own microphone) and
+`far` (everyone else), in one multipart request. The job transcribes them one after the
+other and `GET /v1/jobs/<job_id>/transcript` returns one merged transcript in which each
+segment says `near` or `far`:
+
+```bash
+curl -s -H "Authorization: Bearer $EARMARK_API_TOKEN" \
+  -F "near=@near.flac;type=audio/flac" \
+  -F "far=@far.flac;type=audio/flac" \
+  --form-string "language=en" \
+  --form-string "harmonize=true" \
+  http://127.0.0.1:8787/v1/calls
+# {"job_id":"5c8d2b7a1e3f4a6b9c0d2e4f6a8b1c3d","status":"queued"}
+```
+
+Three rules to know. The upload cap `EARMARK_MAX_UPLOAD_MB` applies to each file. A channel
+whose peak over its first 300 s is at or below -70.0 dBFS (a muted or unplugged microphone) is
+skipped when the other is louder, and the transcript says so in `channels`. With `harmonize`
+on (the default), a `near` segment that repeats overlapping `far` speech, which a microphone
+without headphones picks up from the speakers, is dropped, and the `far` copy stays;
+`harmonize=false` keeps both. Measuring the peak uses PyAV from the `transcribe` extra, which
+the default images include. A `remote` ASR install built without the extra fails each call
+job and the worker warns at startup. The exact rules are in
+[contract/api-v1.md](../contract/api-v1.md) sections 13 to 15.
+
+### 20.8 Checking the token
+
+`GET /v1/whoami` answers `{"label":"operator","api_version":"1.2"}` for a good token and 401
+for a wrong one. It creates nothing and touches no job, so a client can call it to check its
+token and to see which version of the API it is talking to:
+
+```bash
+curl -s -H "Authorization: Bearer $EARMARK_API_TOKEN" http://127.0.0.1:8787/v1/whoami
+```
 
 ## 21. Summaries on a local model
 

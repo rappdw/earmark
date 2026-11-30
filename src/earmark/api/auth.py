@@ -11,6 +11,7 @@ from typing import Final
 
 from pydantic import SecretStr
 from starlette.datastructures import Headers
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
@@ -22,6 +23,14 @@ logger = logging.getLogger(__name__)
 PUBLIC_PATHS: Final = frozenset({"/healthz"})
 WWW_AUTHENTICATE: Final = 'Bearer realm="earmark"'
 UNAUTHORIZED_DETAIL: Final = "missing or invalid API token"
+OPERATOR_LABEL: Final = "operator"
+TOKEN_LABEL_STATE: Final = "earmark_token_label"  # noqa: S105  # a request-state key
+
+
+def token_label(request: Request) -> str | None:
+    """The label the middleware set for this request's token; None when none was set."""
+    label = getattr(request.state, TOKEN_LABEL_STATE, None)
+    return label if isinstance(label, str) else None
 
 
 class ApiTokenError(ValueError):
@@ -101,6 +110,8 @@ class BearerAuthMiddleware:
                 )
                 await response(scope, receive, send)
                 return
+            # Per request: uvicorn and the test client copy the lifespan state for each one.
+            scope.setdefault("state", {})[TOKEN_LABEL_STATE] = OPERATOR_LABEL
         elif kind == "websocket" and self._rejection(scope) is not None:
             await WebSocketClose(code=1008)(scope, receive, send)
             return

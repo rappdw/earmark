@@ -718,6 +718,101 @@ def test_v1_enqueue_log_line(tmp_path: Path, log_stream: io.StringIO) -> None:
     )
 
 
+# -- calls and whoami (step 39) ------------------------------------------------------------
+
+CALL_NEAR_NAME = "MARKNEAR-q7.wav"
+CALL_FAR_NAME = "MARKFAR-2c.wav"
+
+
+def test_v1_call_job_leaks_nothing(tmp_path: Path, log_stream: io.StringIO) -> None:
+    from tests.calls_env import call_env, scripted
+    from tests.wav_helpers import square, wav_bytes
+
+    near = wav_bytes(square(16384))
+    far = wav_bytes(square(8192))
+    fakes = scripted(
+        tmp_path / "data",
+        near=(near, (Segment(start=0.0, end=3.0, text="MARKTEXT-near hello there"),)),
+        far=(far, (Segment(start=3.0, end=6.0, text="MARKTEXT-far good morning"),)),
+    )
+    with call_env(tmp_path, fakes=fakes) as v1:
+        job_id = v1.submit_call(
+            near,
+            far,
+            near_name=CALL_NEAR_NAME,
+            far_name=CALL_FAR_NAME,
+            initial_prompt=V1_PROMPT,
+            language="en",
+        )
+        done = v1.run()
+        assert done.status == "done"
+        assert done.upload_name is None
+        v1.client.get(f"/v1/jobs/{job_id}")
+        as_json = v1.transcript(job_id)
+        as_text = v1.transcript(job_id, "text")
+        assert "MARKTEXT-near" in as_json.text  # the check can see it
+        assert "MARKTEXT-far" in as_text.text
+        assert v1.client.get(f"/v1/jobs/{job_id}/summary").status_code == 409
+        assert v1.client.delete(f"/v1/jobs/{job_id}").status_code == 200
+        v1.client.get(f"/v1/jobs/{job_id}")
+        v1.transcript(job_id)
+        # a call whose far channel is not audio fails at the meter, and logs nothing of it
+        failed_id = v1.submit_call(
+            near,
+            b"ID3" + bytes(64),
+            near_name=CALL_NEAR_NAME,
+            far_name=CALL_FAR_NAME,
+            initial_prompt=V1_PROMPT[:-1] + "y",
+            language="en",
+        )
+        failed = v1.run()
+        assert (failed.id, failed.status) == (failed_id, "failed")
+        assert failed.error is not None
+        assert "MARK" not in failed.error
+        files = _v1_bytes(tmp_path / "data")
+    text = log_stream.getvalue()
+    for expected in ("enqueued job", "call merged", "near channel: peak", "purged"):
+        assert expected in text, expected
+    for marker in ("MARKNEAR", "MARKFAR", "MARKPROMPT", "MARKTEXT"):
+        assert marker not in text
+    assert "earmark.db" in files
+    for name, data in files.items():
+        for needle in (b"MARKTEXT", b"MARKNEAR", b"MARKFAR"):
+            assert needle not in data, (name, needle)
+    assert sum(data.count(b"MARKPROMPT-4e1a") for data in files.values()) <= 1
+
+
+def test_v1_call_log_lines(tmp_path: Path, log_stream: io.StringIO) -> None:
+    from tests.calls_env import call_env
+    from tests.wav_helpers import silence, square, wav_bytes
+
+    with call_env(tmp_path) as v1:
+        job_id = v1.submit_call(wav_bytes(square(16384)), wav_bytes(silence()))
+        v1.run()
+    text = log_stream.getvalue()
+    assert f"enqueued job {job_id}: call of " in text
+    assert ", harmonize on, no delivery (created=True)" in text
+    assert f"job {job_id}: near channel: peak -6.0 dBFS, transcribed" in text
+    assert f"job {job_id}: far channel: no signal, skipped" in text
+    assert f"job {job_id}: call merged: " in text
+    assert " segments (" in text
+    assert ", harmonize on, 0 dropped, " in text
+
+
+def test_whoami_leaks_nothing(tmp_path: Path, log_stream: io.StringIO) -> None:
+    from tests.v1_env import TOKEN as V1_TOKEN
+    from tests.v1_env import v1_env
+
+    with v1_env(tmp_path) as v1:
+        marker = log_stream.tell()
+        for _ in range(3):
+            assert v1.client.get("/v1/whoami").status_code == 200
+        text = log_stream.getvalue()[marker:]
+    assert "whoami" not in text
+    assert V1_TOKEN not in log_stream.getvalue()
+    assert "operator" not in text
+
+
 # -- summaries (step 37) --------------------------------------------------------------------
 
 SUMMARY_TRANSCRIPT = "MARKTRANSCRIPT-" + "t" * 20_000

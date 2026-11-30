@@ -1713,8 +1713,24 @@ def test_deploy_doc_v1_section() -> None:
         assert needle in text, needle
     for heading in ("### 20.1 ", "### 20.2 ", "### 20.3 ", "### 20.4 ", "### 20.5 ", "### 20.6 "):
         assert heading in text, heading
-    assert "moves to schema 6" in section(deploy, "## 15. Backups and upgrades")
+    assert "moves to schema 7" in section(deploy, "## 15. Backups and upgrades")
     assert "#system-three-parts-and-three-seams" in section(deploy, "### 8.5 The PKA side")
+
+
+def test_deploy_doc_calls_and_whoami() -> None:
+    deploy = read_doc("docs/deploy.md")
+    text = _flat(deploy.split("\n## 20. The /v1 API for programs\n", 1)[1].split("\n## 21. ", 1)[0])
+    for needle in (
+        "/v1/calls",
+        "near=@",
+        "far=@",
+        "harmonize",
+        "/v1/whoami",
+        "-70.0 dBFS",
+        "### 20.7 ",
+        "### 20.8 ",
+    ):
+        assert needle in text, needle
 
 
 # --- step 37: summaries -------------------------------------------------------------------

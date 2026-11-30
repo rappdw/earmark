@@ -45,7 +45,8 @@ NOT_AUDIO: Final = (
     "the file does not look like audio: send it with an audio content type such as "
     "audio/mpeg, or a file name ending in an audio extension such as .mp3 or .m4a"
 )
-ONE_FILE: Final = "the form must have exactly one file field named 'file'"
+ONE_FILE_NAMED: Final = "the form must have exactly one file field named '{name}'"
+ONE_FILE: Final = ONE_FILE_NAMED.format(name=FILE_FIELD)
 NO_BOUNDARY: Final = "the multipart form has no boundary"
 INCOMPLETE: Final = "the multipart form is incomplete"
 TOO_MANY_PARTS: Final = "the form has too many parts"
@@ -71,6 +72,13 @@ class ReceivedUpload:
     filename: str | None  # cleaned (clean_upload_name)
 
 
+@dataclass(frozen=True, slots=True)
+class ReceivedFiles:
+    fields: dict[str, str]  # decoded text parts, at most one per name
+    writers: dict[str, UploadWriter]  # one per file field, complete, uncommitted
+    filename: str | None = None  # cleaned; set only for the single field named "file"
+
+
 def too_large(max_file_bytes: int) -> UploadRejected:
     return UploadRejected(
         413,
@@ -84,12 +92,15 @@ class _State:
 
     staging: Staging
     text_fields: tuple[str, ...] = FORM_FIELDS
+    file_fields: tuple[str, ...] = (FILE_FIELD,)
     parts: int = 0
     ended: bool = False
-    writer: UploadWriter | None = None
+    writers: dict[str, UploadWriter] = field(default_factory=dict)
+    current: UploadWriter | None = None  # the writer of the file part being read
     filename: str | None = None
     texts: dict[str, bytearray] = field(default_factory=dict)
-    pending: list[bytes] = field(default_factory=list)  # file data from the current write()
+    # file data from the current write(), each chunk with its writer
+    pending: list[tuple[UploadWriter, bytes]] = field(default_factory=list)
     # per-part state
     kind: str | None = None  # "file", "text" or None
     text_name: str | None = None
@@ -129,8 +140,8 @@ class _State:
         if kind.lower() != b"form-data" or raw_name is None:
             raise UploadRejected(422, MALFORMED)
         name = raw_name.decode("utf-8", "replace")
-        if name == FILE_FIELD:
-            self._begin_file(params.get(b"filename"))
+        if name in self.file_fields:
+            self._begin_file(name, params.get(b"filename"))
         elif name in self.text_fields:
             if b"filename" in params:
                 raise UploadRejected(422, FIELD_NOT_TEXT.format(name=name))
@@ -140,25 +151,30 @@ class _State:
             self.text_name = name
             self.texts[name] = bytearray()
         else:
-            allowed = ", ".join((FILE_FIELD, *self.text_fields))
+            allowed = ", ".join((*self.file_fields, *self.text_fields))
             raise UploadRejected(422, UNKNOWN_FIELD.format(name=name[:40], allowed=allowed))
 
-    def _begin_file(self, raw_filename: bytes | None) -> None:
-        if self.writer is not None:
-            raise UploadRejected(422, ONE_FILE)
+    def _begin_file(self, name: str, raw_filename: bytes | None) -> None:
+        if name in self.writers:
+            raise UploadRejected(422, ONE_FILE_NAMED.format(name=name))
         filename = None if raw_filename is None else raw_filename.decode("utf-8", "replace")
         content_type = self.headers.get(b"content-type", b"").decode("latin-1") or None
         ext = upload_extension(filename, content_type)
         if ext is None:
             raise UploadRejected(415, NOT_AUDIO)
-        self.filename = clean_upload_name(filename)
+        if self.file_fields == (FILE_FIELD,):
+            self.filename = clean_upload_name(filename)
         self.kind = "file"
-        # One sync os.open in the event loop, once per upload.
-        self.writer = self.staging.begin_upload(ext)
+        # One sync os.open in the event loop, once per file.
+        writer = self.staging.begin_upload(ext)
+        self.writers[name] = writer
+        self.current = writer
 
     def on_part_data(self, data: bytes, start: int, end: int) -> None:
         if self.kind == "file":
-            self.pending.append(bytes(data[start:end]))
+            if self.current is None:  # pragma: no cover - a file part always sets it
+                raise UploadRejected(422, MALFORMED)
+            self.pending.append((self.current, bytes(data[start:end])))
         elif self.kind == "text" and self.text_name is not None:
             buffer = self.texts[self.text_name]
             buffer += data[start:end]
@@ -205,19 +221,47 @@ async def receive_upload(
 
     Raises ``UploadRejected``. Whatever it staged is removed before any exception leaves.
     """
-    state = _State(staging, text_fields)
+    received = await receive_files(
+        headers,
+        stream,
+        staging,
+        max_file_bytes=max_file_bytes,
+        file_fields=(FILE_FIELD,),
+        text_fields=text_fields,
+    )
+    return ReceivedUpload(
+        fields=received.fields, writer=received.writers[FILE_FIELD], filename=received.filename
+    )
+
+
+async def receive_files(
+    headers: Headers,
+    stream: AsyncIterator[bytes],
+    staging: Staging,
+    *,
+    max_file_bytes: int,
+    file_fields: tuple[str, ...],
+    text_fields: tuple[str, ...],
+) -> ReceivedFiles:
+    """Like ``receive_upload`` for several file fields, each given exactly once.
+
+    The body limit is ``len(file_fields) * max_file_bytes`` plus the overhead allowance, and
+    each file is capped at ``max_file_bytes``. Every staged writer is aborted before an
+    exception leaves.
+    """
+    state = _State(staging, text_fields, file_fields)
     try:
         return await _receive(headers, stream, state, max_file_bytes)
     except BaseException:
-        if state.writer is not None:
-            state.writer.abort()
+        for writer in state.writers.values():
+            writer.abort()
         raise
 
 
 async def _receive(
     headers: Headers, stream: AsyncIterator[bytes], state: _State, max_file_bytes: int
-) -> ReceivedUpload:
-    body_limit = max_file_bytes + MULTIPART_OVERHEAD_BYTES
+) -> ReceivedFiles:
+    body_limit = len(state.file_fields) * max_file_bytes + MULTIPART_OVERHEAD_BYTES
     declared = headers.get("content-length", "").strip()
     if _DIGITS.fullmatch(declared) and int(declared) > body_limit:
         raise too_large(max_file_bytes)
@@ -239,13 +283,15 @@ async def _receive(
         if consumed != len(chunk):
             raise UploadRejected(422, MALFORMED)
         if state.pending:
-            chunks, state.pending = state.pending, []
-            writer = state.writer
-            if writer is None:  # pragma: no cover - data only arrives after a file part opened
-                raise UploadRejected(422, MALFORMED)
-            if writer.size + sum(len(c) for c in chunks) > max_file_bytes:
-                raise too_large(max_file_bytes)
-            await run_in_threadpool(_write_all, writer, chunks)
+            pending, state.pending = state.pending, []
+            by_writer: dict[UploadWriter, list[bytes]] = {}
+            for writer, data in pending:
+                by_writer.setdefault(writer, []).append(data)
+            for writer, chunks in by_writer.items():
+                if writer.size + sum(len(c) for c in chunks) > max_file_bytes:
+                    raise too_large(max_file_bytes)
+            for writer, chunks in by_writer.items():
+                await run_in_threadpool(_write_all, writer, chunks)
     try:
         parser.finalize()
     except FormParserError:
@@ -253,10 +299,10 @@ async def _receive(
     if not state.ended:
         raise UploadRejected(422, INCOMPLETE)
 
-    writer = state.writer
-    if writer is None:
-        raise UploadRejected(422, ONE_FILE)
-    if writer.size == 0:
+    for name in state.file_fields:
+        if name not in state.writers:
+            raise UploadRejected(422, ONE_FILE_NAMED.format(name=name))
+    if any(writer.size == 0 for writer in state.writers.values()):
         raise UploadRejected(422, EMPTY_FILE)
     fields: dict[str, str] = {}
     for name, raw in state.texts.items():
@@ -264,7 +310,7 @@ async def _receive(
             fields[name] = bytes(raw).decode("utf-8")
         except UnicodeDecodeError:
             raise UploadRejected(422, FIELD_NOT_UTF8.format(name=name)) from None
-    return ReceivedUpload(fields=fields, writer=writer, filename=state.filename)
+    return ReceivedFiles(fields=fields, writers=dict(state.writers), filename=state.filename)
 
 
 def log_rejection(exc: UploadRejected) -> None:

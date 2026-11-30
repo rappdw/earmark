@@ -13,12 +13,14 @@ from typing import Any, Final
 
 import pytest
 
-from earmark.fakes import FakeSummarizer
+from earmark.fakes import FakeSummarizer, FakeTranscriber, make_fake_backends
 from earmark.models import Segment
 from earmark.pipeline.stages import Backends
+from tests.calls_env import CallEnv, key
 from tests.multipart_helpers import audio
 from tests.pipeline_env import BlockingTranscriber, PipelineEnv
 from tests.summary_env import CallbackSummarizer, SummaryEnv, summary_env
+from tests.wav_helpers import square, wav_bytes
 
 EXAMPLE_NAMES = (
     "accepted",
@@ -32,11 +34,28 @@ EXAMPLE_NAMES = (
     "summary-error",
     "summary-job-done",
     "summary",
+    "call-accepted",
+    "call-job-done",
+    "call-transcript-json",
+    "call-transcript-text",
+    "whoami",
 )
 START = datetime(2026, 11, 28, 9, 0, tzinfo=UTC)
 JOB_ID = "3f9c2a7e5b1d4c8e9a6f0b2d4e6a8c01"
 SUMMARY_JOB_ID = "7b1e4d9a2c3f4e5a8b6c0d1e2f3a4b5c"
 SUMMARY_START = datetime(2026, 11, 28, 10, 0, tzinfo=UTC)
+CALL_JOB_ID = "5c8d2b7a1e3f4a6b9c0d2e4f6a8b1c3d"
+CALL_START = datetime(2026, 11, 30, 9, 0, tzinfo=UTC)
+CALL_NEAR = wav_bytes(square(16384))  # -6.0 dBFS
+CALL_FAR = wav_bytes(square(8192))  # -12.0 dBFS
+CALL_NEAR_SEGMENTS = (
+    Segment(start=0.0, end=4.0, text="Good morning, everyone."),
+    Segment(start=4.3, end=8.4, text="so the migration lands on Friday"),
+)
+CALL_FAR_SEGMENTS = (
+    Segment(start=4.2, end=8.5, text="So the migration lands on Friday."),
+    Segment(start=8.6, end=12.0, text="Great, see you then."),
+)
 SUMMARY_TEXT = "## Decisions\n\n- Ship the roadmap in March.\n"
 SEGMENTS = (
     Segment(start=0.0, end=4.2, text="Good morning, everyone."),
@@ -59,7 +78,13 @@ def build_examples(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         return replace(backends, transcriber=blocking, summarizer=timed)
 
     out: dict[str, str] = {}
-    with summary_env(tmp_path, segments=SEGMENTS, backends_hook=hook) as v1:
+    fakes = make_fake_backends(tmp_path / "data")
+    fakes.transcriber = FakeTranscriber(
+        fakes.artifacts,
+        segments=SEGMENTS,  # every audio but the call's two channels
+        scripts={key(CALL_NEAR): CALL_NEAR_SEGMENTS, key(CALL_FAR): CALL_FAR_SEGMENTS},
+    )
+    with summary_env(tmp_path, fakes=fakes, backends_hook=hook) as v1:
         holder.append(v1.env)
         v1.clock.now = START
         accepted = v1.post(payload=audio(64), language="en")
@@ -79,6 +104,7 @@ def build_examples(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         assert deleted.status_code == 200
         out["deleted"] = deleted.text
         _summary_examples(v1, monkeypatch, out)
+        _call_examples(CallEnv(v1.env, v1.client, v1.data_dir), monkeypatch, out)
     assert set(out) == set(EXAMPLE_NAMES)
     return out
 
@@ -96,6 +122,27 @@ def _summary_examples(v1: SummaryEnv, monkeypatch: pytest.MonkeyPatch, out: dict
     assert v1.run().status == "done"
     out["summary-job-done"] = v1.client.get(f"/v1/jobs/{SUMMARY_JOB_ID}").text
     out["summary"] = v1.summary(SUMMARY_JOB_ID).text
+
+
+def _call_examples(v1: CallEnv, monkeypatch: pytest.MonkeyPatch, out: dict[str, str]) -> None:
+    drawn: list[int] = []
+
+    def uuid4() -> uuid.UUID:
+        # The two staged files are named first, so they need two other ids; then the job's.
+        drawn.append(1)
+        return uuid.UUID(int=len(drawn)) if len(drawn) <= 2 else uuid.UUID(CALL_JOB_ID)
+
+    monkeypatch.setattr("earmark.jobs.uuid.uuid4", uuid4)
+    v1.clock.now = CALL_START
+    accepted = v1.post_call(CALL_NEAR, CALL_FAR, language="en")
+    assert accepted.status_code == 202
+    out["call-accepted"] = accepted.text
+    v1.clock.advance(5)
+    assert v1.run().status == "done"
+    out["call-job-done"] = v1.client.get(f"/v1/jobs/{CALL_JOB_ID}").text
+    out["call-transcript-json"] = v1.transcript(CALL_JOB_ID, "json").text
+    out["call-transcript-text"] = v1.transcript(CALL_JOB_ID, "text").text
+    out["whoami"] = v1.client.get("/v1/whoami").text
 
 
 # The seven bodies of contract/api-v1.md as step 36 shipped it (version 1.0), frozen: JSON
@@ -149,5 +196,82 @@ STEP36_EXAMPLES: Final[dict[str, Any]] = {
         "language": "en",
         "duration_s": 9.8,
         "purged_at": "2026-11-28T09:11:05Z",
+    },
+}
+
+
+# The eleven bodies of contract/api-v1.md as step 37 shipped it (version 1.1), frozen: JSON
+# bodies parsed, the text body verbatim. The test of version 1.2 checks that each still holds.
+STEP37_EXAMPLES: Final[dict[str, Any]] = {
+    "accepted": {"job_id": "3f9c2a7e5b1d4c8e9a6f0b2d4e6a8c01", "status": "queued"},
+    "job-queued": {
+        "job_id": "3f9c2a7e5b1d4c8e9a6f0b2d4e6a8c01",
+        "kind": "transcription",
+        "status": "queued",
+        "stage": None,
+        "error": None,
+        "created_at": "2026-11-28T09:00:00Z",
+        "updated_at": "2026-11-28T09:00:00Z",
+        "language": "en",
+        "duration_s": None,
+        "purged_at": None,
+    },
+    "job-done": {
+        "job_id": "3f9c2a7e5b1d4c8e9a6f0b2d4e6a8c01",
+        "kind": "transcription",
+        "status": "done",
+        "stage": "transcribe",
+        "error": None,
+        "created_at": "2026-11-28T09:00:00Z",
+        "updated_at": "2026-11-28T09:10:05Z",
+        "language": "en",
+        "duration_s": 9.8,
+        "purged_at": None,
+    },
+    "transcript-json": {
+        "job_id": "3f9c2a7e5b1d4c8e9a6f0b2d4e6a8c01",
+        "language": "en",
+        "duration_s": 9.8,
+        "segments": [
+            {"start": 0.0, "end": 4.2, "text": "Good morning, everyone."},
+            {"start": 4.2, "end": 9.8, "text": "Let's start with the roadmap."},
+        ],
+        "warnings": [],
+    },
+    "transcript-text": (
+        "[00:00:00] Good morning, everyone.\n[00:00:04] Let's start with the roadmap.\n"
+    ),
+    "deleted": {
+        "job_id": "3f9c2a7e5b1d4c8e9a6f0b2d4e6a8c01",
+        "kind": "transcription",
+        "status": "done",
+        "stage": "transcribe",
+        "error": None,
+        "created_at": "2026-11-28T09:00:00Z",
+        "updated_at": "2026-11-28T09:11:05Z",
+        "language": "en",
+        "duration_s": 9.8,
+        "purged_at": "2026-11-28T09:11:05Z",
+    },
+    "error": {"detail": "this job has no transcript yet; it is queued"},
+    "summary-accepted": {"job_id": "7b1e4d9a2c3f4e5a8b6c0d1e2f3a4b5c", "status": "queued"},
+    "summary-error": {"detail": "this job has no summary yet; it is queued"},
+    "summary-job-done": {
+        "job_id": "7b1e4d9a2c3f4e5a8b6c0d1e2f3a4b5c",
+        "kind": "summary",
+        "status": "done",
+        "stage": "summarize",
+        "error": None,
+        "created_at": "2026-11-28T10:00:00Z",
+        "updated_at": "2026-11-28T10:02:05Z",
+        "language": None,
+        "duration_s": None,
+        "purged_at": None,
+    },
+    "summary": {
+        "job_id": "7b1e4d9a2c3f4e5a8b6c0d1e2f3a4b5c",
+        "model": "example-model",
+        "text": "## Decisions\n\n- Ship the roadmap in March.\n",
+        "warnings": [],
     },
 }

@@ -101,6 +101,15 @@ class Summarizer(Protocol):
         ...
 
 
+class LevelMeter(Protocol):
+    def peak(self, audio: Path, max_seconds: float, /) -> float:
+        """The largest |sample| in [0.0, 1.0] over the first ``max_seconds`` of the audio as
+        decoded for transcription (16 kHz mono; s16 / 32768). Raises UnusableAudioError when
+        the file is not decodable audio or decodes to no samples, PermanentError when the
+        meter cannot run on this worker."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class OutgoingMail:
     """One composed message, ready to hand to a Mailer."""
@@ -144,3 +153,4 @@ class Backends:
     mailer: Mailer
     notifier: Notifier | None  # None when EARMARK_NOTIFY_BACKEND=none
     summarizer: Summarizer | None = None  # None when EARMARK_LLM_BACKEND=none
+    meter: LevelMeter | None = None  # None: call jobs fail permanently (METER_MISSING)

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from earmark.jobs import Enqueued, JobStore, NewJob
 from earmark.models import (
+    CallFields,
     SummaryFields,
     TranscriptionRequest,
     UploadFields,
@@ -107,6 +108,43 @@ class Intake:
             "enqueued job %s: upload of %d bytes, no delivery (created=%s)",
             enqueued.job.id,
             staged.size,
+            enqueued.created,
+        )
+        return enqueued
+
+    def submit_call(self, fields: CallFields, near: StagedUpload, far: StagedUpload, /) -> Enqueued:
+        """Enqueue a call. Deletes both staged files when this raises or finds an existing
+        job. No recipient check: nothing is sent."""
+        try:
+            enqueued = self.store.enqueue(
+                NewJob(
+                    kind="call",
+                    source="upload",
+                    to=None,
+                    upload_file=near.name,
+                    upload_name=None,
+                    content_sha256=near.sha256,
+                    far_upload_file=far.name,
+                    far_content_sha256=far.sha256,
+                    harmonize=fields.harmonize,
+                    delivery="none",
+                    initial_prompt=fields.initial_prompt,
+                    language=fields.language,
+                )
+            )
+        except BaseException:
+            self.staging.release_staged(near)
+            self.staging.release_staged(far)
+            raise
+        if not enqueued.created:
+            self.staging.release_staged(near)
+            self.staging.release_staged(far)
+        logger.info(
+            "enqueued job %s: call of %d and %d bytes, harmonize %s, no delivery (created=%s)",
+            enqueued.job.id,
+            near.size,
+            far.size,
+            "on" if fields.harmonize else "off",
             enqueued.created,
         )
         return enqueued

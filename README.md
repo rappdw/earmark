@@ -70,6 +70,10 @@ can pass an `initial_prompt` and a `language`, and deletes the transcript when i
 Since step 37 it also takes `POST /v1/summaries`: a transcript and instructions, summarised
 by a model server you run on the Spark or its private network (never a cloud model, and
 off until `EARMARK_LLM_BACKEND` is set), fetched by job id and deleted the same way.
+Since step 39 it also takes `POST /v1/calls`: the two channels of a call recording (`near`, the
+operator's microphone, and `far`, the call), transcribed one after the other, with a silent
+channel skipped and the near copies of the remote speech dropped from the merged transcript,
+and `GET /v1/whoami`, which checks a token without creating anything.
 The contract is [contract/api-v1.md](contract/api-v1.md); [docs/deploy.md](docs/deploy.md)
 section 20 says how to reach it, what to send and what a delete removes, and section 21
 how to run the model server.
@@ -196,7 +200,7 @@ Run them as `uv run earmark <command>`.
 
 **Client mode.** With `EARMARK_API_URL` set in your shell, `jobs`, `submit` and `transcript` call the running API with `EARMARK_API_TOKEN` instead of reading `EARMARK_DATA_DIR`: from the API's host (`http://127.0.0.1:8787`) or from another machine (its HTTPS name). See [docs/deploy.md](docs/deploy.md) section 19.
 
-The HTTP API is `POST /transcriptions`, `GET /jobs/{id}`, `GET /jobs/{id}/transcript`, `GET /jobs`, `GET|HEAD /healthz`, and the `/v1` routes `POST /v1/transcriptions`, `GET /v1/jobs/{id}`, `GET /v1/jobs/{id}/transcript`, `POST /v1/summaries`, `GET /v1/jobs/{id}/summary` and `DELETE /v1/jobs/{id}`.
+The HTTP API is `POST /transcriptions`, `GET /jobs/{id}`, `GET /jobs/{id}/transcript`, `GET /jobs`, `GET|HEAD /healthz`, and the `/v1` routes `POST /v1/transcriptions`, `GET /v1/jobs/{id}`, `GET /v1/jobs/{id}/transcript`, `POST /v1/summaries`, `GET /v1/jobs/{id}/summary`, `DELETE /v1/jobs/{id}`, `POST /v1/calls` and `GET /v1/whoami`.
 Everything except `/healthz` needs `Authorization: Bearer $EARMARK_API_TOKEN`. See "HTTP API" in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Configuration

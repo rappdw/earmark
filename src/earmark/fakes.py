@@ -5,6 +5,9 @@ the stage Protocols is structural and is checked in ``tests/test_stages.py``.
 """
 
 import hashlib
+import sys
+import wave
+from array import array
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -25,7 +28,12 @@ from earmark.models import (
     episode_key,
 )
 from earmark.pipeline.stages import Backends, OutgoingMail
-from earmark.transcribe.base import asr_profile, decoded_key_for, with_decode_options
+from earmark.transcribe.base import (
+    UnusableAudioError,
+    asr_profile,
+    decoded_key_for,
+    with_decode_options,
+)
 from earmark.youtube.links import youtube_episode
 
 FAKE_NOW: Final = datetime(2026, 1, 1, tzinfo=UTC)
@@ -203,10 +211,14 @@ class FakeTranscriber(FakeStage[TranscribeCall]):
         model: str = "fake-asr",
         language: str = "en",
         warnings: Sequence[str] = (),
+        scripts: Mapping[str, Sequence[Segment]] | None = None,
+        languages: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__()
         self._artifacts = artifacts
         self._segments = None if segments is None else tuple(segments)
+        self._scripts = {k: tuple(v) for k, v in (scripts or {}).items()}
+        self._languages = dict(languages or {})
         self.model = model
         self.language = language
         self.warnings = tuple(warnings)
@@ -240,7 +252,7 @@ class FakeTranscriber(FakeStage[TranscribeCall]):
             return cached
         if not audio.is_file():
             raise PermanentError(f"audio file missing: {audio.name}")
-        segments = self._segments
+        segments = self._scripts.get(episode.key, self._segments)
         if segments is None:
             segments = (
                 Segment(start=0.0, end=5.0, text=f"Welcome to {episode.show_title}."),
@@ -251,7 +263,8 @@ class FakeTranscriber(FakeStage[TranscribeCall]):
                 h = hashlib.sha256(options.initial_prompt.encode("utf-8")).hexdigest()[:12]
                 segments = (*segments, Segment(start=15.0, end=20.0, text=f"Prompt {h}."))
         last_end = segments[-1].end if segments else 0.0
-        language = self.language if options is None else (options.language or self.language)
+        default_language = self._languages.get(episode.key, self.language)
+        language = default_language if options is None else (options.language or default_language)
         transcript = Transcript(
             episode_key=episode.key,
             language=language,
@@ -339,6 +352,41 @@ class FakeSummarizer(FakeStage[SummarizeCall]):
         )
 
 
+@dataclass(frozen=True)
+class MeterCall:
+    audio: Path
+    max_seconds: float
+
+
+class FakeLevelMeter(FakeStage[MeterCall]):
+    """Reads 16-bit mono WAV files with the standard library; honours the file's own rate."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.computed = 0
+
+    def peak(self, audio: Path, max_seconds: float, /) -> float:
+        self._enter(MeterCall(audio, max_seconds))
+        try:
+            with wave.open(str(audio), "rb") as reader:
+                if reader.getnchannels() != 1 or reader.getsampwidth() != 2:
+                    raise UnusableAudioError(
+                        f"could not decode {audio.name}: the fake meter reads 16-bit mono WAV only"
+                    )
+                frames = min(reader.getnframes(), int(max_seconds * reader.getframerate()))
+                raw = reader.readframes(frames)
+        except (wave.Error, EOFError):
+            raise UnusableAudioError(f"could not decode {audio.name}: not a WAV file") from None
+        samples = array("h")
+        samples.frombytes(raw)
+        if sys.byteorder == "big":  # pragma: no cover - WAV is little-endian
+            samples.byteswap()
+        if not samples:
+            raise UnusableAudioError(f"{audio.name} contains no audio")
+        self.computed += 1
+        return max(abs(s) for s in samples) / 32768
+
+
 @dataclass
 class FakeBackends:
     artifacts: ArtifactStore
@@ -349,6 +397,7 @@ class FakeBackends:
     mailer: FakeMailer
     notifier: FakeNotifier
     summarizer: FakeSummarizer
+    meter: FakeLevelMeter
 
     def backends(self) -> Backends:
         return Backends(
@@ -359,6 +408,7 @@ class FakeBackends:
             mailer=self.mailer,
             notifier=self.notifier,
             summarizer=self.summarizer,
+            meter=self.meter,
         )
 
 
@@ -373,4 +423,5 @@ def make_fake_backends(data_dir: Path) -> FakeBackends:
         mailer=FakeMailer(),
         notifier=FakeNotifier(),
         summarizer=FakeSummarizer(),
+        meter=FakeLevelMeter(),
     )

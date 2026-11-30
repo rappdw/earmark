@@ -33,8 +33,10 @@ GUID_SHA256_PREFIX: Final = "sha256:"
 YOUTUBE_SHOW_ID: Final = "youtube"  # the synthetic show id of a YouTube episode
 GUID_YOUTUBE_PREFIX: Final = "youtube:"
 YOUTUBE_ID: Final = re.compile(r"[A-Za-z0-9_-]{11}")
-JobKind = Literal["ingest", "summary"]
-V1Kind = Literal["transcription", "summary"]  # /v1's name for a job's kind
+JobKind = Literal["ingest", "summary", "call"]
+V1Kind = Literal["transcription", "summary", "call"]  # /v1's name for a job's kind
+CallChannel = Literal["near", "far"]
+ChannelStatus = Literal["transcribed", "skipped"]
 JobStatus = Literal["queued", "running", "done", "failed", "skipped"]
 TranscriptFormat = Literal["note", "text", "json"]
 Stage = Literal[
@@ -64,6 +66,7 @@ REQUEST_ERROR_TYPES: Final = frozenset(
         "transcript_empty",
         "instructions_empty",
         "summary_instructions_too_long",
+        "harmonize_invalid",
     }
 )
 # The field names a request accepts, in the order error messages list them.
@@ -178,6 +181,8 @@ WHISPER_LANGUAGES: Final[tuple[str, ...]] = (
 V1_FORM_FIELDS: Final = ("initial_prompt", "language")
 MAX_SUMMARY_INSTRUCTIONS_CHARS: Final = 20_000
 SUMMARY_FIELDS: Final = ("transcript", "instructions")
+CALL_FILE_FIELDS: Final = ("near", "far")
+CALL_FORM_FIELDS: Final = ("initial_prompt", "language", "harmonize")
 
 EpisodeKey = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{20}$")]
 JobId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
@@ -396,6 +401,25 @@ class V1UploadFields(Model):
         return v
 
 
+class CallFields(V1UploadFields):
+    """The text fields of POST /v1/calls: V1UploadFields plus ``harmonize`` (default true)."""
+
+    harmonize: bool = True
+
+    @field_validator("harmonize", mode="before")
+    @classmethod
+    def _parse_harmonize(cls, v: object) -> object:
+        if isinstance(v, bool):  # a model's own dump, never a form value
+            return v
+        if isinstance(v, str):
+            word = v.strip().lower()
+            if word == "true":
+                return True
+            if word == "false":
+                return False
+        raise PydanticCustomError("harmonize_invalid", "harmonize must be 'true' or 'false'")
+
+
 class SummaryFields(Model):
     """The JSON body of POST /v1/summaries. Both kept verbatim (not stripped)."""
 
@@ -541,9 +565,26 @@ class ShareRecord(Model):
     first_shared_at: AwareDatetime
 
 
+class ChannelResult(Model):
+    """One channel of a finished call."""
+
+    status: ChannelStatus
+    reason: str | None  # the skip reason, else None
+    peak_dbfs: float | None = Field(None, allow_inf_nan=False)  # None: digital zero
+    language: str | None  # None when skipped or no speech
+    duration_s: Seconds | None  # None when skipped or no speech
+    no_speech: bool = False  # transcribed, but the engine found no speech (nothing cached)
+
+
+class CallChannels(Model):
+    near: ChannelResult
+    far: ChannelResult
+
+
 class JobResult(Model):
     duration_s: Seconds  # Transcript.duration_s of the finished job
     language: str | None = None  # the transcript's language
+    channels: CallChannels | None = None  # call jobs only; older rows load without it
 
 
 class SummaryRecord(Model):
@@ -593,6 +634,9 @@ class Job(Model):
     initial_prompt: str | None = None  # /v1 only; cleared by a purge
     language: str | None = None  # /v1 only: the requested language; None means detect
     purged_at: AwareDatetime | None = None
+    far_upload_file: UploadFileName | None = None  # call: the far channel's staged file
+    far_content_sha256: Sha256Hex | None = None  # call: sha256 of the far channel's bytes
+    harmonize: bool | None = None  # call only
 
     def decode_options(self) -> DecodeOptions | None:
         """None for a mail job or a summary, else the options of this /v1 job."""
@@ -634,6 +678,41 @@ class Job(Model):
         return self
 
     @model_validator(mode="after")
+    def _call_rules(self) -> Self:
+        if self.kind == "call":
+            if (
+                self.delivery != "none"
+                or self.source != "upload"
+                or self.upload_file is None
+                or self.content_sha256 is None
+                or self.far_upload_file is None
+                or self.far_content_sha256 is None
+                or self.harmonize is None
+            ):
+                raise ValueError("a call job is a delivery-free upload of two channels")
+        elif (
+            self.far_upload_file is not None
+            or self.far_content_sha256 is not None
+            or self.harmonize is not None
+        ):
+            raise ValueError("only a call job has a far channel or harmonize")
+        return self
+
+    def transcript_keys(self) -> tuple[str, ...]:
+        """Decode keys of the cached transcripts this /v1 job reads: one for a transcription,
+        near's then far's for a call (one when the two hashes are equal), none for a mail
+        job or a summary."""
+        options = self.decode_options()
+        if options is None or self.content_sha256 is None:
+            return ()
+        keys = [decode_key(self.content_sha256, options)]
+        if self.kind == "call" and self.far_content_sha256 is not None:
+            far = decode_key(self.far_content_sha256, options)
+            if far not in keys:
+                keys.append(far)
+        return tuple(keys)
+
+    @model_validator(mode="after")
     def _delivery_requirements(self) -> Self:
         if self.delivery_state in ("sending", "sent") and self.message_id is None:
             raise ValueError("a delivery in progress or done requires message_id")
@@ -658,4 +737,6 @@ class Job(Model):
 
 def v1_kind(job: Job) -> V1Kind:
     """/v1's name for the job's kind."""
-    return "summary" if job.kind == "summary" else "transcription"
+    if job.kind == "summary":
+        return "summary"
+    return "call" if job.kind == "call" else "transcription"
