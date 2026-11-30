@@ -4,7 +4,7 @@ This file is the contract of earmark's `/v1` API, which programs on the operator
 use to have audio transcribed without any mail or push: upload audio, fetch the transcript
 by job id, delete it. Version 1.1 (step 37, 2026-11-28) added summaries on the operator's
 local model, additively. Version 1.2 (step 39, 2026-11-30) added two-channel calls and `whoami`,
-additively. It was written in step 36 (2026-11-28) for earshot, the operator's
+additively. Version 1.3 (step 40, 2026-11-30) added a token for each person, additively. It was written in step 36 (2026-11-28) for earshot, the operator's
 meeting transcriber, which lives outside this repo. The text between the two markers below is
 the contract; a test pins it by hash. `/v1` changes only additively (new optional fields, new
 routes, new values of an informational field). A breaking change is `/v2`, with its own file.
@@ -15,8 +15,9 @@ routes, new values of an informational field). A breaking change is `/v2`, with 
 
 This is version 1 of the API, under the path prefix `/v1`.
 
-- **Authentication.** Every request carries `Authorization: Bearer <token>`. Without it, or
-  with a wrong token, the answer is 401 with `WWW-Authenticate: Bearer realm="earmark"`, and
+- **Authentication.** Every request carries `Authorization: Bearer <token>`. The token is the
+  server's own or a person's (section 17). A revoked token is refused like a wrong one.
+  Without it, or with a wrong token, the answer is 401 with `WWW-Authenticate: Bearer realm="earmark"`, and
   the body is not read. `GET /healthz`, outside `/v1`, is the one route that needs no token,
   and it stays that way: it answers `{"status": "ok"}` and nothing else. `GET /v1/whoami`
   (section 16) checks a token without creating anything.
@@ -49,11 +50,13 @@ Any other field, `to` and `title` included, is a 422. The size cap is the server
 it.
 
 The answer is 202 `{"job_id", "status"}` with `Location: /v1/jobs/<job_id>`. A request
-identical to one that is queued, running, or done within the server's dedupe window (600 s
-unless the operator changed it) returns that job's id instead of a new one. Identical means
-the same audio bytes, the same `initial_prompt` and the same `language`. A job that was
+identical to one **of the same token holder's** that is queued, running, or done within the
+server's dedupe window (600 s unless the operator changed it) returns that job's id instead of
+a new one. Identical means the same audio bytes, the same `initial_prompt` and the same
+`language`. A job that was
 deleted is never returned. Sending the same request again after the window makes a new job,
-which reuses the cached transcript when the audio and options match.
+which reuses the cached transcript when the audio and options match and the token holder is
+the same.
 
 The file's name is used to check that it is audio and is not stored.
 
@@ -76,9 +79,9 @@ Both are non-blank strings, and any other field is a 422. Neither is stripped or
 - **Off.** When the operator has not configured a model server (`EARMARK_LLM_BACKEND`), the
   answer is 503 and the body is not read.
 - **The answer** is 202 `{"job_id", "status"}` with `Location: /v1/jobs/<job_id>`. A request
-  identical to one that is queued, running, or done within the server's dedupe window (600 s
-  unless the operator changed it) returns that job's id instead of a new one. Identical means
-  the same transcript and the same instructions. A job that failed or was deleted is never
+  identical to one of the same token holder's that is queued, running, or done within the
+  server's dedupe window (600 s unless the operator changed it) returns that job's id instead
+  of a new one. Identical means the same transcript and the same instructions. A job that failed or was deleted is never
   returned.
 - **The input is deleted when the job ends.** The transcript and instructions wait on the
   service's disk only while the job is queued or running.
@@ -113,7 +116,8 @@ Answers 200 with the job:
 | `duration_s` | The audio's length in seconds once the job is done, else `null`. For a call, the longer of its channels. Always `null` for a summary. |
 | `purged_at` | When the job was deleted, else `null`. |
 
-The answer is 404 for an id this API did not create, and the response carries
+The answer is 404 for an id this API did not create, or one created with another person's
+token (section 17), and the response carries
 `Cache-Control: no-store`. A job that fails for a transient reason is retried by the service
 with a delay; its `status` goes back to `queued` between attempts.
 
@@ -167,7 +171,8 @@ Deletes a finished job's data: the transcript files, any staged upload, and the 
 `initial_prompt`. It answers 200 with the job as `GET` shows it, now with `purged_at` set.
 A repeated `DELETE` answers 200 with the same job, so a client can retry after a lost answer.
 
-- **Shared transcripts.** The transcript is shared by every job with the same audio, the same
+- **Shared transcripts.** The transcript is shared by every job of the same token holder with
+  the same audio, the same
   `initial_prompt` and the same `language`. Deleting one deletes the transcript for all of
   them, and every finished job that shared it becomes deleted too. A job of that kind that is
   still queued or running is left alone; if it had already found the transcript it finishes
@@ -178,6 +183,8 @@ A repeated `DELETE` answers 200 with the same job, so a client can retry after a
   transcription or another call, that shares either transcript is deleted too, and so, in
   turn, is every finished job sharing a transcript of those. A queued or running call is
   refused with 409.
+- **Other people.** A job is never shared with another token holder's, and deleting one never
+  touches another person's job.
 - **Active jobs.** A queued or running job is refused with 409. There is no cancel.
 - **Summaries.** A summary job's summary file and any input left are removed. A summary is
   never shared between jobs, so deleting one deletes only that job.
@@ -193,8 +200,9 @@ Every error is `{"detail": "<message>"}`. Text in angle brackets varies.
 
 | Status | `detail` | When |
 |---|---|---|
-| 401 | `missing or invalid API token` | Any route, no or wrong token |
-| 404 | `job not found` | Unknown job, or a job this API did not create |
+| 401 | `missing or invalid API token` | Any route, no, wrong or revoked token |
+| 403 | `this token may use only the /v1 API` | A person's token on any route outside /v1 except /healthz |
+| 404 | `job not found` | Unknown job, a job this API did not create, or another token holder's job |
 | 409 | `this job has no transcript yet; it is <status>` | Transcript of a queued or running job |
 | 409 | `this job has no transcript yet; it is <status> (stage: <stage>)` | The same, once a stage is set |
 | 409 | `this job has no transcript; it failed` | Transcript of a failed job |
@@ -500,7 +508,23 @@ The call examples are of two 1-second 16 kHz mono WAV files, `near` peaking at -
 <!-- api-v1-example:whoami -->
 
 ```json
-{ "label": "operator", "api_version": "1.2" }
+{ "label": "operator", "api_version": "1.3" }
+```
+
+`GET /v1/whoami` with a person's token labelled `alex`:
+
+<!-- api-v1-example:whoami-person -->
+
+```json
+{ "label": "alex", "api_version": "1.3" }
+```
+
+`GET /jobs` with a person's token, 403:
+
+<!-- api-v1-example:forbidden -->
+
+```json
+{ "detail": "this token may use only the /v1 API" }
 ```
 
 ## 13. POST /v1/calls
@@ -606,12 +630,33 @@ Answers 200 `{"label", "api_version"}` with `Cache-Control: no-store`, or 401 fo
 missing or wrong token (section 1). It creates nothing and touches no job, so a client can
 call it to check its token.
 
-- `label` names the holder of the token: `operator` for the server's token. A client must
-  not assume that value.
-- `api_version` is this contract's version as a string, `"1.2"`. A client may compare it to
+- `label` names the holder of the token: `operator` for the server's token, otherwise the
+  label the operator gave the person's token (1 to 32 characters of `a-z`, `0-9` and `-`). A
+  client must not assume either.
+- `api_version` is this contract's version as a string, `"1.3"`. A client may compare it to
   decide whether a route exists.
 
-## 17. Revisions
+## 17. Tokens for each person
+
+- **Issuing.** The operator can give each person a token of their own. A client treats it as
+  an opaque bearer token: the same header, the same 401.
+- **Ownership.** Every job belongs to the token holder whose token created it. With any other
+  token (the server's own included), `GET /v1/jobs/{id}`, its transcript, its summary and
+  `DELETE` answer 404 `job not found`, exactly as for an id that does not exist.
+- **Dedupe and caches.** Dedupe (sections 2, 3 and 13) and shared transcripts (section 9)
+  apply within one token holder's jobs. Two people sending the same audio each get their own
+  job, and each is transcribed. Neither can tell, from any answer or its timing, whether the
+  other sent it.
+- **Rotation.** A rotated token stops working at once. The new token sees the same jobs.
+- **Revocation.** A revoked token is 401 `missing or invalid API token`. Its jobs are then
+  deleted, finished jobs as `DELETE` deletes them and queued ones failed with
+  `the token was revoked`, unless the operator kept them. Either way no token can reach them
+  again.
+- **Scope.** A person's token may use `/v1` only. Every other route except `/healthz`
+  answers 403 `this token may use only the /v1 API`.
+- **`whoami`** answers the token's own label (section 16).
+
+## 18. Revisions
 
 - **1.0** (step 36, 2026-11-28): transcriptions.
 - **1.1** (step 37, 2026-11-28): `kind`, the summary routes, the caps and section 8.
@@ -619,5 +664,8 @@ call it to check its token.
 - **1.2** (step 39, 2026-11-30): two-channel calls (`POST /v1/calls`, the job kind `call`,
   the silence skip, harmonize, the transcript additions), `GET /v1/whoami`, and the statement
   that `/healthz` stays unauthenticated. Additive.
+- **1.3** (step 40, 2026-11-30): a token for each person: ownership and the 404 for another
+  holder's job, per-person dedupe and transcripts, rotation and revocation, the 403 outside
+  `/v1`, `whoami`'s label. Additive.
 
 <!-- api-v1:end -->

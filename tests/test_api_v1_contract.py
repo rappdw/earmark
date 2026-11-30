@@ -8,7 +8,7 @@ import pytest
 
 from earmark.api import upload
 from earmark.api.app import STORE_UNAVAILABLE_DETAIL
-from earmark.api.auth import UNAUTHORIZED_DETAIL
+from earmark.api.auth import FORBIDDEN_DETAIL, UNAUTHORIZED_DETAIL
 from earmark.api.v1 import API_V1_VERSION
 from earmark.fetch import MIB, limit_text
 from earmark.models import (
@@ -48,6 +48,7 @@ from tests.api_v1_examples import (
     EXAMPLE_NAMES,
     STEP36_EXAMPLES,
     STEP37_EXAMPLES,
+    STEP39_EXAMPLES,
     build_examples,
 )
 from tests.doc_helpers import between_markers, read_doc
@@ -55,7 +56,8 @@ from tests.test_docs import _assert_placeholders
 
 # Version 1.0 (step 36) was 6823155ddaee3f08f01abb72735a7f3390f9a987a8ab619cf891dc9f3fab419d.
 # Version 1.1 (step 37) was 89126dfad44ce1aa159548aa9226c3edac474f3c23c37d74c0afddb155ce9669.
-API_V1_SHA256 = "1a14de4af55ee21d324d6952901d902d218250399e32a1e25966c35aa3a8e8fe"
+# Version 1.2 (step 39) was 1a14de4af55ee21d324d6952901d902d218250399e32a1e25966c35aa3a8e8fe.
+API_V1_SHA256 = "a1826e6ca0fdc874146da547ceb59b4494462f8bbee53edcc44ea0173a1bd0e6"
 
 
 def _block() -> str:
@@ -109,6 +111,7 @@ def _code_messages() -> set[str]:
     too_large = upload.too_large(1024 * MIB).detail.replace(limit, "<limit>")
     return {
         UNAUTHORIZED_DETAIL,
+        FORBIDDEN_DETAIL,
         JOB_NOT_FOUND,
         NOT_YET.format(status="<status>"),
         NOT_YET_AT_STAGE.format(status="<status>", stage="<stage>"),
@@ -187,6 +190,7 @@ def test_api_v1_error_statuses() -> None:
     assert by_detail[V1_ONLY_MULTIPART] == 415
     assert by_detail[STILL_ACTIVE.format(status="<status>")] == 409
     assert by_detail[UNAUTHORIZED_DETAIL] == 401
+    assert by_detail[FORBIDDEN_DETAIL] == 403
     assert by_detail[SUMMARIES_OFF] == 503
     assert by_detail[SUMMARY_ONLY_JSON] == 415
     assert by_detail[SUMMARY_BODY_TOO_LARGE.format(limit="<limit>")] == 413
@@ -257,16 +261,17 @@ def test_api_v1_summary_failures_stated() -> None:
 
 
 def test_api_v1_revisions_listed() -> None:
-    text = re.sub(r"\s+", " ", _block().split("\n## 17. ")[1])
+    text = re.sub(r"\s+", " ", _block().split("\n## 18. ")[1])
     assert "**1.0** (step 36" in text
     assert "**1.1** (step 37" in text
     assert "**1.2** (step 39" in text
+    assert "**1.3** (step 40" in text
     assert "Additive" in text
 
 
 def test_api_v1_sections_are_numbered_in_order() -> None:
     numbers = [int(n) for n in re.findall(r"^## (\d+)\. ", _block(), re.MULTILINE)]
-    assert numbers == list(range(1, 18))
+    assert numbers == list(range(1, 19))
 
 
 def test_api_v1_step36_examples_still_hold(examples: dict[str, str]) -> None:
@@ -311,12 +316,30 @@ def test_api_v1_step37_examples_still_hold(examples: dict[str, str]) -> None:
             assert json.loads(current) == frozen, name
 
 
+def test_api_v1_step39_examples_still_hold(examples: dict[str, str]) -> None:
+    assert set(STEP39_EXAMPLES) == {
+        "call-accepted",
+        "call-job-done",
+        "call-transcript-json",
+        "call-transcript-text",
+        "whoami",
+    }
+    for name, frozen in STEP39_EXAMPLES.items():
+        current = examples[name]
+        if name == "call-transcript-text":
+            assert current == frozen
+        elif name == "whoami":
+            assert json.loads(current) == {**frozen, "api_version": API_V1_VERSION}
+        else:
+            assert json.loads(current) == frozen, name
+
+
 def test_api_v1_version_stated() -> None:
     block = _block()
     assert "This is version 1 of the API" in block
     intro = read_doc("contract/api-v1.md").split("<!-- api-v1:begin -->")[0]
-    assert "Version 1.2 (step 39" in re.sub(r"\s+", " ", intro)
-    assert API_V1_VERSION == "1.2"
+    assert "Version 1.3 (step 40" in re.sub(r"\s+", " ", intro)
+    assert API_V1_VERSION == "1.3"
     _, whoami = _example("whoami")
     assert json.loads(whoami)["api_version"] == API_V1_VERSION
     assert f'`"{API_V1_VERSION}"`' in block
@@ -360,3 +383,18 @@ def test_api_v1_healthz_stays_open() -> None:
     text = _flat(1)
     assert "/healthz" in text
     assert "needs no token" in text
+
+
+def test_api_v1_person_tokens_stated() -> None:
+    text = _flat(17)
+    for needle in (
+        "job not found",
+        "403",
+        "this token may use only the /v1 API",
+        "missing or invalid API token",
+        "the token was revoked",
+        "rotated",
+        "/healthz",
+    ):
+        assert needle in text, needle
+    assert any(status == 403 for status, _ in _table_details())

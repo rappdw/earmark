@@ -22,11 +22,14 @@ from earmark.models import (
     ChannelStatus,
     Job,
     JobId,
+    Principal,
     Segment,
     content_key,
     decode_key,
 )
 from earmark.staging import Staging, upload_files
+from earmark.tokens import REVOKED_JOB_ERROR as REVOKED_JOB_ERROR
+from earmark.tokens import TokenStore
 from earmark.transcripts import (
     JSON_MEDIA_TYPE,
     NOT_YET,
@@ -181,9 +184,9 @@ class V1TranscriptView(BaseModel):
     warnings: tuple[str, ...]
 
 
-def v1_job(store: JobStore, job_id: str) -> Job | None:
-    """The job, or None when it is unknown or not a delivery-free job."""
-    job = store.get(job_id)
+def v1_job(store: JobStore, job_id: str, *, owner: str) -> Job | None:
+    """The job, or None when it is unknown, not a delivery-free job, or another owner's."""
+    job = store.get_owned(job_id, owner)
     if job is None or job.delivery != "none":
         return None
     return job
@@ -356,20 +359,22 @@ def purge_summary_job(store: JobStore, artifacts: ArtifactStore, staging: Stagin
     removed = artifacts.remove_summary(job.id)
     if job.upload_file is not None:
         staging.remove_upload(job.upload_file)
-    purged = store.mark_purged(job.id)
+    purged = store.mark_purged(job.id, owner=job.owner)
     if not store.checkpoint():
         logger.debug("the database checkpoint after a purge was busy")
     logger.info("job %s purged (%d job(s), %d file(s) removed)", job.id, len(purged), removed)
     return purged[0]
 
 
-def purge_job(store: JobStore, artifacts: ArtifactStore, staging: Staging, job_id: str) -> Job:
+def purge_job(
+    store: JobStore, artifacts: ArtifactStore, staging: Staging, job_id: str, *, owner: str
+) -> Job:
     """Delete a finished delivery-free job's transcript, staged file and prompt.
 
     Files go first, so a failure leaves the job unpurged and a retry works. Raises
     JobNotFoundError, JobActiveError, or OSError from the file deletions.
     """
-    job = v1_job(store, job_id)
+    job = v1_job(store, job_id, owner=owner)
     if job is None:
         raise JobNotFoundError(job_id)
     if job.purged_at is not None:
@@ -378,13 +383,13 @@ def purge_job(store: JobStore, artifacts: ArtifactStore, staging: Staging, job_i
         raise JobActiveError(job)
     if job.kind == "summary":
         return purge_summary_job(store, artifacts, staging, job)
-    group = store.purge_group(job_id)
+    group = store.purge_group(job_id, owner=owner)
     removed = 0
     for key in sorted(group.keys):
         removed += artifacts.remove_decoded(key)
     for name in upload_files(job):
         staging.remove_upload(name)
-    purged = store.mark_purged(job_id)
+    purged = store.mark_purged(job_id, owner=owner)
     # A job that finished between the two calls may share more transcripts.
     for key in sorted({k for j in purged for k in j.transcript_keys()} - group.keys):
         try:
@@ -401,3 +406,57 @@ def purge_job(store: JobStore, artifacts: ArtifactStore, staging: Staging, job_i
         logger.debug("the database checkpoint after a purge was busy")
     logger.info("job %s purged (%d job(s), %d file(s) removed)", job_id, len(purged), removed)
     return purged[0]
+
+
+@dataclass(frozen=True, slots=True)
+class RevocationPurge:
+    """What a sweep of one revoked owner's jobs did."""
+
+    purged: int  # finished jobs purged by this call (siblings included)
+    failed_queued: int
+    running: int  # left to the worker
+    errors: int  # finished jobs whose files could not be deleted
+
+
+def purge_owner_jobs(
+    store: JobStore, artifacts: ArtifactStore, staging: Staging, owner: str
+) -> RevocationPurge:
+    """Fail the owner's queued jobs and purge its finished ones. Logs only a warning per
+    job whose files could not be deleted; callers log the summary."""
+    queued = store.fail_revoked_queued(owner)
+    for failed in queued:
+        staging.release(failed)
+    purged = 0
+    errors = 0
+    for listed in store.unpurged_finished(owner):
+        job = v1_job(store, listed.id, owner=owner)
+        if job is None:
+            continue
+        if job.purged_at is not None:
+            purged += 1  # a sibling that an earlier job's purge in this call took
+            continue
+        try:
+            purge_job(store, artifacts, staging, job.id, owner=owner)
+        except (JobActiveError, JobNotFoundError):
+            continue  # requeued meanwhile; the next sweep catches it
+        except OSError as exc:
+            errors += 1
+            logger.warning("could not delete the files of job %s: %s", job.id, type(exc).__name__)
+            continue
+        purged += 1
+    return RevocationPurge(
+        purged=purged,
+        failed_queued=len(queued),
+        running=store.running_count(owner),
+        errors=errors,
+    )
+
+
+def purge_revoked(
+    store: JobStore, artifacts: ArtifactStore, staging: Staging, tokens: TokenStore
+) -> list[tuple[Principal, RevocationPurge]]:
+    """``purge_owner_jobs`` for each revoked owner that still has jobs to purge."""
+    return [
+        (principal, purge_owner_jobs(store, artifacts, staging, principal.owner))
+        for principal in tokens.owners_to_purge()
+    ]

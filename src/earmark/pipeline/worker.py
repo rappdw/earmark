@@ -136,6 +136,7 @@ class Worker:
             logger.warning("job %s: %s", stale.id, stale.error)
             if stale.status == "failed":
                 self._pipeline.finish(stale, self._pipeline.load_episode(stale))
+        self._pipeline.purge_revoked()
         claim = self._jobs.claim_next()
         if claim is None:
             return None
@@ -147,6 +148,7 @@ class Worker:
                 ran = self._pipeline.run(claim, interruptible=self._window)
         except Shutdown:
             return self._release(claim)
+        self._pipeline.purge_revoked()
         final = ran if ran is not None else self._jobs.get(job_id)
         if final is not None:
             logger.info("job %s %s in %.1f s", job_id, final.status, time.monotonic() - started)

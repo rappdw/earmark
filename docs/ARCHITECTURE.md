@@ -252,7 +252,7 @@ backend, not the pipeline.
 | Question | Decision | How to change it |
 |---|---|---|
 | Scope | The service transcribes, and delivers the transcript by email (step 25). Under `/v1` it also summarises a client's transcript on a local model (step 37). Its sources are Apple Podcasts episodes, YouTube videos (step 32), direct audio URLs and uploads. It files nothing: the PKA files, through the receiving skill (part 3, steps 29–30). | See "System", "Re-scope decisions" and "Delivering". |
-| State | The job table (SQLite, WAL), including each job's delivery state (step 25). The per-episode cache under `DATA_DIR` (`episode.json`, `shared.json`, `transcript.json`, `transcript.txt`, podcast audio while it is needed). The per-options transcripts of `/v1` jobs under `transcripts/<decode_key>/`, kept until the client deletes them (step 36). The summaries of `/v1` summary jobs under `summaries/<job_id>/`, kept until the client deletes them (step 37). Per-job staging files for uploads, direct URLs, YouTube audio and summary inputs (`uploads/`, `downloads/`, deleted when the job ends; steps 24, 32, 37), and Deno's small cache (`cache/deno/`, step 32). earmark is not a system of record. A database from earlier than step 22 is refused, not migrated (see "Database identity"). | A new migration in `db.py`. |
+| State | The job table (SQLite, WAL), including each job's delivery state (step 25) and owner (step 40), and the person tokens' hashes and labels (step 40). The per-episode cache under `DATA_DIR` (`episode.json`, `shared.json`, `transcript.json`, `transcript.txt`, podcast audio while it is needed). The per-options transcripts of `/v1` jobs under `transcripts/<decode_key>/`, kept until the client deletes them (step 36). The summaries of `/v1` summary jobs under `summaries/<job_id>/`, kept until the client deletes them (step 37). Per-job staging files for uploads, direct URLs, YouTube audio and summary inputs (`uploads/`, `downloads/`, deleted when the job ends; steps 24, 32, 37), and Deno's small cache (`cache/deno/`, step 32). earmark is not a system of record. A database from earlier than step 22 is refused, not migrated (see "Database identity"). | A new migration in `db.py`. |
 | Delivery | Ordinary email over SMTP submission (stdlib `smtplib`, verified TLS, AUTH) from a sending mailbox on the operator's domain. It carries two Markdown attachments in the mail contract (`contract: 2` since step 32, drafted by pka-skills, owned by this repo; the text is `contract/mail-v2.md`, a list of changes to `contract/mail-v1.md`, which the receiving skill still accepts). AMAP, outside this repo, carries the mail to the PKA. Delivery is at-least-once: a resend keeps the `Message-ID` and `job_id` (step 25). | Implement another `Mailer`. |
 | Notification | ntfy, off unless `EARMARK_NTFY_URL` is set: one JSON publish to the server root per finished job, with no link (steps 15, 22, 24, 25). A delivered job's push reads `Sent: <label>`, with the masked recipient and the duration. Works with public ntfy.sh or a self-hosted server on the LAN or tailnet. The Shortcut can also poll `GET /jobs/{id}`. | Implement another `Notifier`. |
 | Requests | `POST /transcriptions`, taking JSON or a streamed multipart upload; every request names one `to` from `EARMARK_ALLOWED_RECIPIENTS` (step 24). And `POST /v1/transcriptions` (step 36), a streamed multipart upload with optional `initial_prompt` and `language` and no `to`: a delivery-free job, behind the bearer token only. And `POST /v1/summaries` (step 37), JSON `{transcript, instructions}`: a delivery-free summary job. | See "HTTP API", `docs/steps/24-transcription-requests.md`, `docs/steps/36-v1-api.md` and `docs/steps/37-v1-summaries.md`. |
@@ -338,6 +338,9 @@ src/earmark/
   db.py                SQLite connection, migrations (PRAGMA user_version), and the lineage
                        check (PRAGMA application_id, step 22)
   jobs.py              JobStore
+  tokens.py            TokenStore (step 40): person tokens, stored as SHA-256 only, with label,
+                       owner id and times; add, rotate, revoke, list, lookup; new_token;
+                       standard library, db and models only
   fetch.py             GuardedFetcher: guarded GET and streaming download, address policy,
                        pinned-address network backend (step 06)
   audio.py             HttpAudioFetcher, the `http` AudioFetcher backend (step 06)
@@ -355,7 +358,9 @@ src/earmark/
   v1_jobs.py           the delivery-free jobs of /v1: v1_job, read_v1_transcript (the JSON and
                        text views), purge_job; light imports (step 36); read_v1_summary,
                        SummaryLimits and the summary messages (step 37); read_call_transcript
-                       and the call views, purge by transcript keys (step 39)
+                       and the call views, purge by transcript keys (step 39); the owner
+                       check on every read and purge, purge_owner_jobs and purge_revoked
+                       (step 40)
   calls.py             two-channel calls, pure and standard library only: peak_dbfs,
                        decide_skips (the silence skip), norm_text and harmonize (earshot's
                        rule), merge_channels, call_text, call_channels (step 39)
@@ -513,11 +518,17 @@ to job text.
       `WHISPER_LANGUAGES`, the 100 codes of faster-whisper 1.2.1's `_LANGUAGE_CODES` (a `slow`
       test pins the copy).
   - `DecodeOptions`: `initial_prompt` and `language` (`None`: detect), the per-request
-    decode options a delivery-free job carries to the transcriber.
+    decode options a delivery-free job carries to the transcriber, and (step 40) `owner`
+    (`OwnerId`, default `operator`), the job's owner, which only scopes the cache: no engine
+    reads it and it is not part of the ASR profile.
   - `decode_key(content_sha256, options)`: the first 20 hex of
-    `sha256(json ["v1", content_sha256, initial_prompt, language])`. It names the job's
-    transcript directory, `transcripts/<decode_key>/`, so the same bytes with the same
-    options share one transcript and other options get another.
+    `sha256(json ["v1", content_sha256, initial_prompt, language])`, with
+    `"owner:<owner id>"` appended to the list when the owner is not `operator` (step 40). It
+    names the job's transcript directory, `transcripts/<decode_key>/`, so the same bytes with
+    the same options and the same owner share one transcript, and other options or another
+    owner get another. The operator's keys are the step 36 keys, so no file moves.
+  - `Principal` (step 40): `label` and `owner` of the token a request carries;
+    `OPERATOR_PRINCIPAL` is `("operator", "operator")`.
   - `CallFields` (step 39), the text fields of `POST /v1/calls`: `V1UploadFields` plus
     `harmonize: bool = True`, parsed from `true` or `false` in any case (stripped), anything
     else `harmonize must be 'true' or 'false'`. `CALL_FILE_FIELDS = ("near", "far")`.
@@ -569,6 +580,10 @@ to job text.
     `far_upload_file`, `far_content_sha256` and `harmonize: bool` (all three `None` on every
     other kind), with the decode options of a transcription (migration `0007_calls`, a table
     rebuild for the `kind` check).
+  - **Step 40: `owner`** (`OwnerId`: `operator` or 32 hex; migration `0008_tokens`, default
+    `operator`). A mail job's owner is always `operator`. `decode_options()` carries it, so
+    `transcript_keys()`, the runner, the readers and the purge are per owner with no other
+    change. Neither `JobView` nor `V1JobView` shows it.
   - **Per source:**
     - `apple_podcasts`: `url` is the canonical episode URL, so `Episode.url` is canonical
       too.
@@ -1553,6 +1568,11 @@ they cannot be guessed or enumerated through `GET /jobs/{id}`.
   - **Call jobs** (step 39) use `sha256(json ["call", "sha256:<near hex>", "sha256:<far hex>",
     initial_prompt, language, harmonize])`, with the same lookup. Near and far swapped is
     another request.
+  - **Per owner** (step 40). For a job whose `owner` is not `operator`, each of the three
+    delivery-free keys above gets one more element, `"owner:<owner id>"`, at the end of its
+    list; the operator's keys are unchanged. Identical requests from two people are two jobs,
+    and the partial unique index keeps working because the keys differ. A mail job is always
+    the operator's.
 - **Purge** (step 36). `mark_purged(job_id)` takes a finished delivery-free job and, in one
   `BEGIN IMMEDIATE`, sets `purged_at`, clears `initial_prompt` and replaces `dedupe_key` with
   `purged:<id>` on it and on every other finished delivery-free job with the same dedupe key
@@ -1569,6 +1589,23 @@ they cannot be guessed or enumerated through `GET /jobs/{id}`.
     Python). For transcriptions alone this is exactly the old dedupe-key group. A call's keys
     are both channels', skipped or not. `purge_group(job_id)` computes the same set read-only,
     so `v1_jobs.purge_job` can delete the files first.
+  - **Within one owner** (step 40). `purge_group(job_id, *, owner)` and
+    `mark_purged(job_id, *, owner)` raise `JobNotFoundError` for another owner's job, and the
+    closure's candidate query adds `AND owner = :owner`. Transcript keys already differ by
+    owner, so this filter is defence in depth: one person's DELETE never touches another's job.
+- **Owners and revocation** (step 40). Migration `0008_tokens` adds `jobs.owner` (`TEXT NOT
+  NULL DEFAULT 'operator'`, checked `operator` or 32 hex; index `jobs_by_owner (owner,
+  status)`) and the `tokens` table (`tokens.TokenStore`): `owner` (32 hex, unique, made by
+  `uuid4().hex` at `add`; it never changes on `rotate`), `label` (`[a-z0-9-]{1,32}`, never
+  `operator`, unique among unrevoked rows), `token_sha256` (64 hex, unique), `created_at`,
+  `rotated_at`, `revoked_at`, `keep_jobs`. A revoked label can be added again, as a new row
+  with a new owner id, so its old jobs stay unreachable. Revoking without `--keep-jobs`
+  purges the owner's jobs through `v1_jobs.purge_owner_jobs`: queued jobs are failed with
+  `the token was revoked` and purged in one update (`fail_revoked_queued`) and their staged
+  input removed; finished jobs go through `purge_job` as a DELETE would; running jobs are left
+  to finish. The worker calls `Pipeline.purge_revoked()` after `requeue_stale` on every poll
+  and again after each job, so a running job is purged when it ends, and a job enqueued in a
+  race with the revocation is caught on the next poll.
   - **Normalisation.** `to` is normalised and `instructions` stripped before the key is
     computed.
   - **Content.** The same bytes as an upload and as a URL are different requests, because a
@@ -1657,7 +1694,8 @@ Step 22; exact rules in `docs/steps/22-rescope-remove.md` section 4.2.
 
 ```
 $EARMARK_DATA_DIR/               a local filesystem: WAL needs shared memory (no NFS/SMB)
-  earmark.db                    jobs (application id ERMK, schema 7); WAL mode, secure_delete
+  earmark.db                    jobs and person tokens' hashes (application id ERMK, schema 8,
+                                step 40); WAL mode, secure_delete
   outbox/<job_id>.eml           only with EARMARK_MAIL_BACKEND=fake: the message the fake
                                 mailer "sent" (0o600; step 25)
   uploads/                      staging.Staging, owned by the API (mode 0o700; step 24)
@@ -1683,7 +1721,9 @@ $EARMARK_DATA_DIR/               a local filesystem: WAL needs shared memory (no
     transcript.json             written last; its existence marks the transcript cached
     transcript.txt              Transcript.to_text()
   transcripts/<decode_key>/     a delivery-free job's transcript, per audio and decode options
-                                (step 36); written by the worker, removed by DELETE /v1/jobs/{id}
+                                (step 36) and per owner (step 40: the operator's keys are the
+                                step 36 keys, so existing directories stay where they are);
+                                written by the worker, removed by DELETE /v1/jobs/{id}
     transcript.json             written last, stamped with the profile (no prompt text in it)
     transcript.txt              Transcript.to_text()
   summaries/<job_id>/           a summary job's output (0o700; step 37), removed by DELETE
@@ -1711,6 +1751,19 @@ ASCII. Interactive docs and `/openapi.json` are off. Errors are `{"detail": "<sh
 message>"}`, written to be shown by the Shortcut as is; validation errors never echo
 input. A `sqlite3.Error` is 503 with `Retry-After`. Details in `docs/steps/04-api.md`.
 
+**Person tokens** (step 40; exact rules in `docs/steps/40-person-tokens.md`). Besides
+`EARMARK_API_TOKEN`, whose holder is the principal `operator`, the middleware accepts a
+person token: `earmark_` plus 43 URL-safe characters (256 random bits), looked up by its
+SHA-256 in the `tokens` table on every request (through the threadpool), so `earmark token`
+changes take effect at once, with no restart. The operator token is compared first and needs
+no database. A revoked or unknown token is 401 with the same body and headers as a wrong one.
+A person token is accepted on `/v1` only (`/v1` or a path under `/v1/`): anywhere else but
+`/healthz` it is 403 `this token may use only the /v1 API`, before routing and before the
+body is read. A `sqlite3.Error` during the lookup is the 503 above. On success the
+middleware sets the label in `scope["state"]` (`TOKEN_LABEL_STATE`, read by `whoami`) and the
+`Principal(label, owner)` in `scope["earmark.principal"]` (`PRINCIPAL_SCOPE_KEY`, read by the
+`/v1` routes). A websocket is accepted for the operator token only, as before.
+
 | Route | Purpose |
 |---|---|
 | `POST /transcriptions` | JSON `{url, to, instructions?, title?, timestamp?}` (`TranscriptionRequest`, at most 64 KiB), or `multipart/form-data` with one `file` part plus the text fields `to`, `instructions`, `title` and `timestamp` (the file at most `EARMARK_MAX_UPLOAD_MB`). The answer is 202 `{job_id, status, created}` with `Location: /jobs/{id}`; `created` is `false` when dedupe returned an existing job. 401 bad token. 413 too large. 415 a content type that is neither, or an upload that does not look like audio. 422 an invalid body, a missing, invalid or not-allowed `to`, or a bad URL, show link or YouTube link (not one video, or no valid id), with a message the Shortcut can display. Step 24; it replaced `POST /ingest`. |
@@ -1724,7 +1777,7 @@ input. A `sqlite3.Error` is 503 with `Retry-After`. Details in `docs/steps/04-ap
 | `POST /v1/summaries` | Step 37. JSON `{transcript, instructions}` only; 202 `{job_id, status}` with `Location`. 401; 413 a body over 12 × the caps; 415 not JSON; 422 any other field, a missing or blank field, instructions over 20 000 characters, a transcript over `EARMARK_LLM_MAX_TRANSCRIPT_CHARS`; 503 when `EARMARK_LLM_BACKEND` is `none`. |
 | `GET /v1/jobs/{id}/summary` | Step 37. `{job_id, model, text, warnings}`. 404; 409 not yet, failed, or a transcription or call job; 410 purged or gone; 500 unreadable. The transcript route answers 409 for a summary job. |
 | `POST /v1/calls` | Step 39, `contract/api-v1.md` §13 to §15. `multipart/form-data` only: the files `near` and `far`, each exactly once and each at most `EARMARK_MAX_UPLOAD_MB`, plus the optional text fields `initial_prompt`, `language` and `harmonize` (`true`/`false`, default `true`). 202 `{job_id, status}` with `Location`. 401, 413, 415 (not multipart, or a file that is not audio), 422 (any other field, a missing or repeated file, an empty file, a bad value). The transcript route serves a call's merged transcript with `channel`, `channels` and `harmonize`. |
-| `GET /v1/whoami` | Step 39. `{label, api_version}`: `operator` and `"1.2"`. Creates nothing and touches no job. 401 for a bad token. |
+| `GET /v1/whoami` | Step 39. `{label, api_version}`: the token's label (`operator` for `EARMARK_API_TOKEN`, a person's label since step 40) and `"1.3"` (step 40). Creates nothing and touches no job. 401 for a bad or revoked token. |
 | `GET`, `HEAD /healthz` | Liveness, no auth, `{"status": "ok"}`. |
 
 **`POST /transcriptions`** (step 24; exact rules in `docs/steps/24-transcription-requests.md`
@@ -1844,15 +1897,25 @@ client-facing text is `contract/api-v1.md`, pinned by hash).
 - **`whoami`** (step 39). The bearer middleware puts the token's label in the request scope
   (`scope["state"]`, which uvicorn and the test client copy per request); `GET /v1/whoami`
   answers it with `API_V1_VERSION`. Step 40 sets other labels there.
+- **Ownership** (step 40). Every job has an `owner`: `operator` for `EARMARK_API_TOKEN` (and
+  for every job made before step 40, and every mail job), or a person token's owner id. Each
+  `/v1` route reads the `Principal` the middleware set and passes its owner to
+  `v1_jobs.v1_job(store, job_id, owner=…)` and `purge_job(…, owner=…)`, which treat another
+  owner's job exactly as an unknown id: 404 `job not found`, byte for byte, before any state
+  check (so another owner's active job is 404, not 409). On `/v1` the operator is one owner
+  among the others. The unversioned routes and `earmark jobs` and `earmark transcript` in
+  local mode show the operator's jobs only (`JobStore.get_owned`, `list_recent(owner=…)`).
+  Dedupe, transcript caches and the purge closure are per owner (see "Jobs"), so nothing one
+  person does is observable from another token, a cache hit's speed included.
 - **Summaries** (step 37; `contract/api-v1.md` §3, §7, §8). The handler checks, in order: off
   (503, before the body), JSON (415), the byte cap (413), `SummaryFields` (422), the
   transcript's character cap (422); then `Intake.submit_summary` stages the canonical input
   and enqueues. It makes no outbound request. Logs carry ids, sizes, token counts and timings,
   never the transcript, instructions or output.
 - **One job type.** `/v1` creates and shows delivery-free jobs only. A mail job's id under
-  `/v1` is 404, as an unknown one. The unversioned routes list `/v1` jobs (an upload with
-  `to: null`), and the unversioned transcript route answers 409 for one, naming
-  `/v1/jobs/{id}/transcript`.
+  `/v1` is 404, as an unknown one. The unversioned routes list the operator's `/v1` jobs (an
+  upload with `to: null`; a person's jobs are not shown there, step 40), and the unversioned
+  transcript route answers 409 for one, naming `/v1/jobs/{id}/transcript`.
 - **Upload.** `api.upload.receive_upload(..., text_fields=("initial_prompt", "language"))`,
   the same streaming reader, caps, part limit, audio check and cleanup as step 24. Then
   `V1UploadFields`, then `Intake.submit_v1`, which checks no recipient (nothing is sent) and
@@ -2139,6 +2202,18 @@ and handles text they wrote.
   transcript, the instructions or the output, and the server's error text is never copied
   (`tests/test_leaks.py` feeds marked values, including a server that echoes its input). The
   model server keeps whatever it keeps in its own logs; `docs/deploy.md` section 21 says so.
+- **The token store** (step 40). Person tokens are `earmark_` plus `secrets.token_urlsafe(32)`
+  (256 bits). earmark keeps only each token's SHA-256 (hex, in `tokens.token_sha256`); a
+  plain hash is enough for 256 random bits, and the lookup is an indexed equality on it. The
+  token itself exists only in the request header and in the one line `earmark token add` or
+  `rotate` prints to stdout; it is never logged, stored, put in an error, or shown by
+  `earmark token list`, and neither is its hash or any part of either. Logs name a token's
+  holder by its label. `rotate` replaces the hash, so the old token stops at once; `revoke`
+  sets `revoked_at`, after which the token is 401 like a wrong one. Only the person's own
+  token reaches their jobs: the operator token is 404 on them under `/v1`, and the
+  unversioned routes do not show them. The database is the operator's: whoever can read
+  `EARMARK_DATA_DIR` can read every job row and transcript, and the token store does not
+  change that (`docs/deploy.md` section 20).
 - **Leak rules for `/v1`** (step 36; call jobs since step 39, whose logs carry ids, sizes,
   peaks, skip reasons, drop counts and timings; `whoami` logs nothing and returns no secret),
   tested in `tests/test_leaks.py` with marked values fed through submit, run, fetch and purge:
@@ -2388,6 +2463,9 @@ and handles text they wrote.
     a log line, error, job, push or doctor line (`tests/test_leaks.py` feeds marked values
     and searches all of them). They are not in the log redactor's list, which is built
     before the secret is read.
+  - **Person tokens** (step 40) are secrets too, and are not settings: see "The token store"
+    above. `tests/test_leaks.py` searches every log, response, job error and command output for
+    the token, any 8-character piece of its random part, and its hash.
 
 ## Testing
 

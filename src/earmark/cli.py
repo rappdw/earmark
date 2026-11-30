@@ -5,6 +5,7 @@ import logging
 import sqlite3
 import sys
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Final, NoReturn
 
@@ -15,7 +16,7 @@ from earmark.config import ConfigError, Settings, load_settings
 from earmark.db import DatabaseSetupError
 from earmark.jobs import LIST_LIMIT_MAX
 from earmark.log import configure_logging
-from earmark.models import JobStatus, TranscriptFormat
+from earmark.models import OPERATOR_OWNER, JobStatus, TranscriptFormat
 
 if TYPE_CHECKING:
     from earmark.api.schemas import JobView
@@ -101,6 +102,174 @@ def _existing_store_or_exit(settings: Settings, command: str) -> "JobStore":
     except (DatabaseSetupError, sqlite3.Error, OSError) as exc:
         typer.echo(f"earmark {command}: cannot open the job store: {exc}", err=True)
         raise typer.Exit(code=1) from None
+
+
+token_app = typer.Typer(
+    name="token",
+    no_args_is_help=True,
+    help="Issue, rotate and revoke the /v1 tokens of other people.",
+)
+app.add_typer(token_app, name="token")
+RUN_IN_API_HINT: Final = (
+    "  Run it where the service's database is: docker compose exec api earmark token ..."
+)
+
+
+def _token_store_or_exit(command: str) -> tuple[Settings, "JobStore"]:
+    """Settings and the existing local job store. Ignores EARMARK_API_URL: a token is issued
+    into the database the server reads, or not at all."""
+    from earmark.db import MissingDatabaseError
+    from earmark.jobs import open_existing_job_store
+
+    settings = _load_or_exit()
+    configure_logging(settings.log_level, settings.secret_values())
+    try:
+        return settings, open_existing_job_store(settings)
+    except MissingDatabaseError as exc:
+        typer.echo(f"earmark token: {exc}; nothing was created.", err=True)
+        typer.echo(RUN_IN_API_HINT, err=True)
+        raise typer.Exit(code=1) from None
+    except (DatabaseSetupError, sqlite3.Error, OSError) as exc:
+        typer.echo(f"earmark token: cannot open the job store: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+
+def _token_error_exit(exc: Exception) -> NoReturn:
+    from earmark.tokens import LabelError
+
+    typer.echo(f"earmark token: {exc}", err=True)
+    raise typer.Exit(code=2 if isinstance(exc, LabelError) else 1)
+
+
+@token_app.command("add")
+def token_add(label: Annotated[str, typer.Argument(help="Who the token is for.")]) -> None:
+    """Issue a /v1 token for a person. The token is printed once; only its hash is kept."""
+    from earmark.tokens import TokenError, TokenStore
+
+    _, store = _token_store_or_exit("add")
+    try:
+        token = TokenStore(store.database).add(label)
+    except TokenError as exc:
+        _token_error_exit(exc)
+    except (sqlite3.Error, OSError) as exc:
+        typer.echo(f"earmark token: cannot open the job store: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(token)
+    typer.echo(
+        f"token for '{label}' added; it is shown once and earmark keeps only its hash.", err=True
+    )
+    logger.info("token for %s added", label)
+
+
+@token_app.command("rotate")
+def token_rotate(label: Annotated[str, typer.Argument(help="Whose token to replace.")]) -> None:
+    """Replace a person's token. The old one stops at once and the jobs are kept."""
+    from earmark.tokens import TokenError, TokenStore
+
+    _, store = _token_store_or_exit("rotate")
+    try:
+        token = TokenStore(store.database).rotate(label)
+    except TokenError as exc:
+        _token_error_exit(exc)
+    except (sqlite3.Error, OSError) as exc:
+        typer.echo(f"earmark token: cannot open the job store: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(token)
+    typer.echo(
+        f"token for '{label}' rotated; the old one no longer works, and its jobs are kept.",
+        err=True,
+    )
+    logger.info("token for %s rotated", label)
+
+
+@token_app.command("revoke")
+def token_revoke(
+    label: Annotated[str, typer.Argument(help="Whose token to stop.")],
+    keep_jobs: Annotated[
+        bool,
+        typer.Option("--keep-jobs", help="Keep the person's jobs; the token still stops."),
+    ] = False,
+) -> None:
+    """Stop a person's token and, unless --keep-jobs, delete their jobs."""
+    from earmark.artifacts import ArtifactStore
+    from earmark.staging import Staging
+    from earmark.tokens import TokenError, TokenStore
+    from earmark.v1_jobs import purge_owner_jobs
+
+    settings, store = _token_store_or_exit("revoke")
+    purged = failed = running = errors = 0
+    try:
+        outcome = TokenStore(store.database).revoke(label, keep_jobs=keep_jobs)
+        artifacts = ArtifactStore(settings.data_dir)
+        staging = Staging(settings.data_dir)
+        for principal in outcome.purge:
+            done = purge_owner_jobs(store, artifacts, staging, principal.owner)
+            purged += done.purged
+            failed += done.failed_queued
+            running += done.running
+            errors += done.errors
+    except TokenError as exc:
+        _token_error_exit(exc)
+    except (sqlite3.Error, OSError) as exc:
+        typer.echo(f"earmark token: cannot open the job store: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    line = (
+        f"token for '{label}' revoked" if outcome.revoked_now else f"no active token for '{label}'"
+    )
+    if keep_jobs:
+        line += "; its jobs are kept"
+    else:
+        line += f"; {purged} job(s) purged, {failed} queued job(s) failed"
+        if running:
+            line += f", {running} running job(s) will be purged when they end"
+    typer.echo(line)
+    if outcome.revoked_now:
+        logger.info("token for %s revoked (%d purged, %d failed)", label, purged, failed)
+    else:
+        logger.info("jobs of revoked token %s purged (%d purged, %d failed)", label, purged, failed)
+    if errors:
+        typer.echo(
+            f"earmark token: could not delete the files of {errors} job(s); run the command again",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+
+def _token_time(value: datetime | None) -> str:
+    return "-" if value is None else value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@token_app.command("list")
+def token_list() -> None:
+    """List the people's tokens: labels, status and times. Never a token."""
+    from earmark.tokens import TokenStore
+
+    _, store = _token_store_or_exit("list")
+    try:
+        infos = TokenStore(store.database).list()
+    except (sqlite3.Error, OSError) as exc:
+        typer.echo(f"earmark token: cannot open the job store: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    if not infos:
+        typer.echo("no tokens")
+        return
+    typer.echo("LABEL  STATUS  CREATED  ROTATED  REVOKED")
+    for info in infos:
+        if info.revoked_at is None:
+            status = "active"
+        else:
+            status = "revoked (jobs kept)" if info.keep_jobs else "revoked"
+        typer.echo(
+            "  ".join(
+                (
+                    info.label,
+                    status,
+                    _token_time(info.created_at),
+                    _token_time(info.rotated_at),
+                    _token_time(info.revoked_at),
+                )
+            )
+        )
 
 
 @app.command("config")
@@ -417,13 +586,16 @@ def jobs_command(
         store = _existing_store_or_exit(settings, "jobs")
         try:
             if job_id is not None:
-                found = store.get(job_id)
+                found = store.get_owned(job_id, OPERATOR_OWNER)
                 if found is None:
                     typer.echo("earmark jobs: job not found", err=True)
                     raise typer.Exit(code=1)
                 one = job_view(found)
             else:
-                jobs = [job_view(j) for j in store.list_recent(shown, status=status)]
+                jobs = [
+                    job_view(j)
+                    for j in store.list_recent(shown, status=status, owner=OPERATOR_OWNER)
+                ]
         except (DatabaseSetupError, sqlite3.Error, OSError) as exc:
             typer.echo(f"earmark jobs: cannot open the job store: {exc}", err=True)
             raise typer.Exit(code=1) from None
@@ -496,7 +668,7 @@ def transcript_command(
 
     store = _existing_store_or_exit(settings, "transcript")
     try:
-        job = store.get(job_id)
+        job = store.get_owned(job_id, OPERATOR_OWNER)
     except (DatabaseSetupError, sqlite3.Error, OSError) as exc:
         typer.echo(f"earmark transcript: cannot open the job store: {exc}", err=True)
         raise typer.Exit(code=1) from None

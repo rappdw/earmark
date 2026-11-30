@@ -21,6 +21,7 @@ from earmark.jobs import LIST_LIMIT_MAX, Enqueued
 from earmark.models import (
     FORM_FIELDS,
     JSON_FIELDS,
+    OPERATOR_OWNER,
     JobStatus,
     TranscriptFormat,
     TranscriptionRequest,
@@ -143,7 +144,7 @@ def build_router(
 
     @router.get("/jobs/{job_id}")
     def get_job(job_id: str) -> JobView:
-        job = store.get(job_id)
+        job = store.get_owned(job_id, OPERATOR_OWNER)
         if job is None:
             raise HTTPException(status_code=404, detail=JOB_NOT_FOUND)
         return job_view(job)
@@ -153,7 +154,7 @@ def build_router(
         job_id: str,
         fmt: Annotated[TranscriptFormat, Query(alias="format")] = "note",
     ) -> Response:
-        job = store.get(job_id)
+        job = store.get_owned(job_id, OPERATOR_OWNER)
         if job is None:
             raise HTTPException(status_code=404, detail=JOB_NOT_FOUND)
         try:
@@ -181,7 +182,11 @@ def build_router(
         limit: Annotated[int, Query(ge=1, le=LIST_LIMIT_MAX)] = 20,
         status: JobStatus | None = None,
     ) -> JobList:
-        return JobList(jobs=tuple(job_view(j) for j in store.list_recent(limit, status=status)))
+        return JobList(
+            jobs=tuple(
+                job_view(j) for j in store.list_recent(limit, status=status, owner=OPERATOR_OWNER)
+            )
+        )
 
     @router.api_route("/healthz", methods=["GET", "HEAD"])
     def healthz() -> Health:

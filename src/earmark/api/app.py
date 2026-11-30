@@ -10,6 +10,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from earmark import __version__
+from earmark.api.auth import (
+    STORE_UNAVAILABLE_DETAIL as STORE_UNAVAILABLE_DETAIL,
+)
 from earmark.api.auth import BearerAuthMiddleware, require_api_token
 from earmark.api.routes import build_router
 from earmark.artifacts import ArtifactStore
@@ -20,12 +23,12 @@ from earmark.models import JSON_FIELDS, REQUEST_ERROR_TYPES
 from earmark.staging import Staging
 from earmark.submission import Intake
 from earmark.summarize.options import SERVER_BACKENDS, LlmOptions
+from earmark.tokens import TokenStore
 from earmark.v1_jobs import SummaryLimits
 
 logger = logging.getLogger(__name__)
 
 MAX_DETAIL_CHARS: Final = 300
-STORE_UNAVAILABLE_DETAIL: Final = "the job store is unavailable; try again shortly"
 _OBJECT_TYPES: Final = frozenset({"model_attributes_type", "model_type", "dict_type"})
 
 
@@ -131,5 +134,5 @@ def create_app(
     )
     app.add_exception_handler(RequestValidationError, _on_validation_error)
     app.add_exception_handler(sqlite3.Error, _on_store_error)
-    app.add_middleware(BearerAuthMiddleware, token=token)
+    app.add_middleware(BearerAuthMiddleware, token=token, tokens=TokenStore(store.database))
     return app

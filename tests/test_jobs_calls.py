@@ -124,7 +124,7 @@ def test_migration_0007_keeps_rows(tmp_path: Path) -> None:
         )
         before = [dict(r) for r in conn.execute("SELECT * FROM jobs ORDER BY seq")]
     db = open_database(path)
-    assert db.identity() == (APPLICATION_ID, 7)
+    assert db.identity() == (APPLICATION_ID, 8)
     with db.connect() as conn:
         after = [dict(r) for r in conn.execute("SELECT * FROM jobs ORDER BY seq")]
         indexes = {r["name"] for r in conn.execute("PRAGMA index_list(jobs)")}
@@ -134,6 +134,7 @@ def test_migration_0007_keeps_rows(tmp_path: Path) -> None:
         assert new_row.pop("far_upload_file") is None
         assert new_row.pop("far_content_sha256") is None
         assert new_row.pop("harmonize") is None
+        assert new_row.pop("owner") == "operator"
         assert new_row == old_row
     store = JobStore(db)
     jobs = [store.get(c * 32) for c in "abc"]

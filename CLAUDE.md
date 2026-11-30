@@ -26,7 +26,9 @@ no push. On the Spark the worker runs the GPU image (`Dockerfile.gpu`, step 26),
 which builds CTranslate2 with CUDA. A `/v1` upload is transcribed and kept for its client,
 with no mail and no push. A `/v1` call (step 39) is the two channels of a call recording,
 transcribed one after the other, with a silent channel skipped and the near copies of remote
-speech dropped from the merged transcript; `GET /v1/whoami` checks a token.
+speech dropped from the merged transcript; `GET /v1/whoami` checks a token. From step 40 the
+operator can issue a `/v1` token to each person (`earmark token`); a person's jobs, dedupe and
+transcripts are theirs alone.
 
 ## Status
 
@@ -110,20 +112,24 @@ The whole repo's layout is "Repo layout" in `docs/ARCHITECTURE.md`.
 - **Never log or print a secret**: the API token, the ASR key, the LLM key
   (`EARMARK_LLM_API_KEY`), the ntfy URL and token, from step 25 the SMTP password, and from step 38 the OAuth client
   secret (read from the file the mail file names, never held in `Settings`), the access token and
-  the XOAUTH2 initial response. `Settings` holds the others as `SecretStr`.
+  the XOAUTH2 initial response, and from step 40 the person tokens of `/v1` (`earmark_…`),
+  their hashes, and any part of either; `earmark token add` and `rotate` print a token once,
+  to stdout, and nowhere else. `Settings` holds the others as `SecretStr`.
 - **Recipients and instructions must not leak** (step 24). Instructions never appear in
   logs or pushes. An address appears in logs and pushes only masked (`j…@example.org`).
   A direct URL appears in logs and pushes host-only. For a `/v1` job (step 36) no log line
   carries the upload's file name (never stored), the `initial_prompt` or transcript text;
   logs carry ids, sizes, timings, status and errors. A summary job's (step 37) transcript,
-  instructions and output never appear in a log or in `job.error`.
+  instructions and output never appear in a log or in `job.error`. (Step 40) logs name a
+  person by their token's label.
 - **The recipient allowlist is the gate** (step 24). Every `to` is checked against
   `EARMARK_ALLOWED_RECIPIENTS`. Unset refuses every request. `all` is the operator's
   written acceptance of a risk, warned about at startup and by doctor. earmark never
   defaults the recipient or the sender. A `/v1` job has no `to`, sends nothing, and has the
   bearer token as its only gate.
-- **`/v1` is a contract** (step 36): `contract/api-v1.md`, pinned by hash; additive changes
-  only; a breaking change is `/v2`; the unversioned routes stay as they are.
+- **`/v1` is a contract** (step 36): `contract/api-v1.md`, pinned by hash, at 1.3 with
+  per-person tokens (step 40); additive changes only; a breaking change is `/v2`; the
+  unversioned routes stay as they are.
 - **Mail follows the contract exactly** (step 25): `contract: 2` since step 32 (contract 1
   is still accepted by the receiving skill), drafted by pka-skills and owned by this repo,
   still a draft. The texts are `contract/mail-v2.md` (a list of changes to

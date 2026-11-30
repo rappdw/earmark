@@ -60,9 +60,11 @@ from earmark.summarize.base import (
     NOT_CONFIGURED,
     check_result,
 )
+from earmark.tokens import TokenStore
 from earmark.transcribe.base import NoSpeechError, UnusableAudioError
 from earmark.transcribe.levels import METER_MISSING
 from earmark.transcripts import episode_for_job
+from earmark.v1_jobs import purge_revoked
 from earmark.youtube.links import video_id_from_canonical
 
 logger = logging.getLogger(__name__)
@@ -121,6 +123,22 @@ class Pipeline:
         self._secrets = tuple(secrets)
 
     # -- public -----------------------------------------------------------------------
+
+    def purge_revoked(self) -> None:
+        """Delete the jobs of revoked tokens: queued ones fail, finished ones are purged, and a
+        running one is purged by the sweep after it ends. Raises only sqlite3.Error."""
+        swept = purge_revoked(
+            self._jobs, self._artifacts, self._staging, TokenStore(self._jobs.database)
+        )
+        for principal, done in swept:
+            if done.purged or done.failed_queued or done.running:
+                logger.info(
+                    "revoked token %s: %d job(s) purged, %d queued job(s) failed, %d running",
+                    principal.label,
+                    done.purged,
+                    done.failed_queued,
+                    done.running,
+                )
 
     def run(
         self,

@@ -24,6 +24,7 @@ from earmark.config import Settings
 from earmark.db import Database, MissingDatabaseError, database_path, open_database
 from earmark.models import (
     MAX_UTC_OFFSET_MIN,
+    OPERATOR_OWNER,
     Clock,
     Delivery,
     Job,
@@ -35,6 +36,7 @@ from earmark.models import (
     is_episode_key,
     utc_now,
 )
+from earmark.tokens import REVOKED_JOB_ERROR
 
 RETRY_BASE_S: Final = 60.0
 RETRY_FACTOR: Final = 4
@@ -44,6 +46,7 @@ _MAX_EXPONENT: Final = 16
 NO_DATA_DIR: Final = "EARMARK_DATA_DIR ({path}) does not exist"
 NO_DATABASE: Final = "there is no job database in EARMARK_DATA_DIR ({path})"
 _JOB_ID_RE: Final = re.compile(r"[0-9a-f]{32}")
+_OWNER_RE: Final = re.compile(r"operator|[0-9a-f]{32}")
 
 
 class LeaseLostError(RuntimeError):
@@ -87,6 +90,7 @@ class NewJob:
     far_upload_file: str | None = None  # call: the far channel's staged file
     far_content_sha256: str | None = None
     harmonize: bool | None = None  # call only
+    owner: str = OPERATOR_OWNER
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,19 +152,35 @@ def _dedupe_key(kind: JobKind, source: Source, subject: str, to: str, instructio
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _v1_dedupe_key(content_sha256: str, initial_prompt: str | None, language: str | None) -> str:
+def _owned(parts: list[object], owner: str) -> list[object]:
+    """``parts`` unchanged for the operator, else with the owner appended: one more element,
+    so a person's key can never equal the operator's."""
+    return parts if owner == OPERATOR_OWNER else [*parts, "owner:" + owner]
+
+
+def _v1_dedupe_key(
+    content_sha256: str,
+    initial_prompt: str | None,
+    language: str | None,
+    owner: str = OPERATOR_OWNER,
+) -> str:
     """A list of another length than a mail key, so the two can never be equal."""
     payload = json.dumps(
-        ["ingest", "upload", "none", "sha256:" + content_sha256, initial_prompt, language],
+        _owned(
+            ["ingest", "upload", "none", "sha256:" + content_sha256, initial_prompt, language],
+            owner,
+        ),
         ensure_ascii=False,
         separators=(",", ":"),
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _summary_dedupe_key(content_sha256: str) -> str:
+def _summary_dedupe_key(content_sha256: str, owner: str = OPERATOR_OWNER) -> str:
     """A list of two elements; mail keys have five and /v1 transcription keys six."""
-    payload = json.dumps(["summary", "sha256:" + content_sha256], separators=(",", ":"))
+    payload = json.dumps(
+        _owned(["summary", "sha256:" + content_sha256], owner), separators=(",", ":")
+    )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -170,11 +190,22 @@ def _call_dedupe_key(
     initial_prompt: str | None,
     language: str | None,
     harmonize: bool,
+    owner: str = OPERATOR_OWNER,
 ) -> str:
     """The first element differs from every other kind's key, and order matters: near and
     far swapped is another request."""
     payload = json.dumps(
-        ["call", "sha256:" + near_sha, "sha256:" + far_sha, initial_prompt, language, harmonize],
+        _owned(
+            [
+                "call",
+                "sha256:" + near_sha,
+                "sha256:" + far_sha,
+                initial_prompt,
+                language,
+                harmonize,
+            ],
+            owner,
+        ),
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -218,6 +249,7 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         far_upload_file=row["far_upload_file"],
         far_content_sha256=row["far_content_sha256"],
         harmonize=None if row["harmonize"] is None else bool(row["harmonize"]),
+        owner=row["owner"],
     )
 
 
@@ -242,13 +274,13 @@ def _purge_closure(conn: sqlite3.Connection, root: Job) -> list[Job]:
         rows = conn.execute(
             """
             SELECT * FROM jobs
-            WHERE delivery = 'none' AND kind IN ('ingest', 'call')
+            WHERE delivery = 'none' AND kind IN ('ingest', 'call') AND owner = :owner
               AND purged_at IS NULL AND status IN ('done', 'failed', 'skipped')
               AND (content_sha256 IN (SELECT value FROM json_each(:shas))
                    OR far_content_sha256 IN (SELECT value FROM json_each(:shas)))
             ORDER BY seq
             """,
-            {"shas": json.dumps(sorted(shas))},
+            {"shas": json.dumps(sorted(shas)), "owner": root.owner},
         ).fetchall()
         for row in rows:
             if row["id"] in members:
@@ -322,6 +354,7 @@ class JobStore:
             far_upload_file=new.far_upload_file,
             far_content_sha256=new.far_content_sha256,
             harmonize=new.harmonize,
+            owner=new.owner,
         )
         if (
             new.kind == "call"
@@ -335,11 +368,12 @@ class JobStore:
                 new.initial_prompt,
                 new.language,
                 new.harmonize,
+                new.owner,
             )
         elif new.kind == "summary" and new.content_sha256 is not None:
-            key = _summary_dedupe_key(new.content_sha256)
+            key = _summary_dedupe_key(new.content_sha256, new.owner)
         elif new.delivery == "none" and new.content_sha256 is not None:
-            key = _v1_dedupe_key(new.content_sha256, new.initial_prompt, new.language)
+            key = _v1_dedupe_key(new.content_sha256, new.initial_prompt, new.language, new.owner)
         elif new.to is not None:
             key = _dedupe_key("ingest", new.source, subject, new.to, new.instructions)
         else:  # pragma: no cover - _validate refuses it
@@ -366,11 +400,11 @@ class JobStore:
                                   title, upload_file, upload_name, content_sha256, dedupe_key,
                                   attempts, run_after, warnings, shared_at, created_at,
                                   updated_at, utc_offset_min, delivery, initial_prompt,
-                                  language, far_upload_file, far_content_sha256, harmonize)
+                                  language, far_upload_file, far_content_sha256, harmonize, owner)
                 VALUES (:id, :kind, 'queued', :source, :url, :to, :instructions, :title,
                         :upload_file, :upload_name, :content_sha256, :key, 0, :now, '[]',
                         :shared, :now, :now, :offset_min, :delivery, :initial_prompt,
-                        :language, :far_upload_file, :far_content_sha256, :harmonize)
+                        :language, :far_upload_file, :far_content_sha256, :harmonize, :owner)
                 """,
                 {
                     "id": job.id,
@@ -393,6 +427,7 @@ class JobStore:
                     "far_upload_file": new.far_upload_file,
                     "far_content_sha256": new.far_content_sha256,
                     "harmonize": None if new.harmonize is None else int(new.harmonize),
+                    "owner": new.owner,
                 },
             )
         return Enqueued(job, True)
@@ -400,6 +435,10 @@ class JobStore:
     @staticmethod
     def _validate(new: NewJob) -> str:
         """The dedupe subject of ``new``; ValueError if it breaks the source rules."""
+        if _OWNER_RE.fullmatch(new.owner) is None:
+            raise ValueError("owner must be 'operator' or 32 lower-case hex characters")
+        if new.delivery == "mail" and new.owner != OPERATOR_OWNER:
+            raise ValueError("a mail job belongs to the operator")
         if new.kind == "call":
             if (
                 new.delivery != "none"
@@ -477,7 +516,7 @@ class JobStore:
             raise ValueError("only an upload job has upload_file")
         return new.url
 
-    def purge_group(self, job_id: str) -> PurgeGroup:
+    def purge_group(self, job_id: str, *, owner: str = OPERATOR_OWNER) -> PurgeGroup:
         """Read-only: the finished jobs that a purge of ``job_id`` would take with it.
 
         Raises JobNotFoundError (unknown, mail job, bad id) and JobActiveError (queued or
@@ -487,7 +526,7 @@ class JobStore:
             raise JobNotFoundError(job_id)
         with self._db.connect() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            if row is None or row["delivery"] != "none":
+            if row is None or row["delivery"] != "none" or row["owner"] != owner:
                 raise JobNotFoundError(job_id)
             job = _row_to_job(row)
             if job.status in ("queued", "running"):
@@ -498,7 +537,7 @@ class JobStore:
         keys = frozenset(k for m in members for k in m.transcript_keys())
         return PurgeGroup(job, tuple(members), keys)
 
-    def mark_purged(self, job_id: str) -> list[Job]:
+    def mark_purged(self, job_id: str, *, owner: str = OPERATOR_OWNER) -> list[Job]:
         """Mark a finished /v1 job, and every finished one sharing its transcripts, purged.
 
         Sharing is followed transitively (a call has two transcripts). A summary job is purged
@@ -512,7 +551,7 @@ class JobStore:
         now = _to_db(self._now())
         with self._db.transaction() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            if row is None or row["delivery"] != "none":
+            if row is None or row["delivery"] != "none" or row["owner"] != owner:
                 raise JobNotFoundError(job_id)
             job = _row_to_job(row)
             if job.purged_at is not None:
@@ -842,20 +881,74 @@ class JobStore:
             rows = conn.execute("SELECT id FROM jobs WHERE status = 'running'").fetchall()
         return {str(r["id"]) for r in rows}
 
-    def list_recent(self, limit: int = 20, *, status: JobStatus | None = None) -> list[Job]:
+    def list_recent(
+        self, limit: int = 20, *, status: JobStatus | None = None, owner: str | None = None
+    ) -> list[Job]:
+        """The newest jobs. ``owner`` None lists every owner's (internal use only)."""
         if not 1 <= limit <= LIST_LIMIT_MAX:
             raise ValueError(f"limit must be between 1 and {LIST_LIMIT_MAX}")
         with self._db.connect() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM jobs
-                WHERE :status IS NULL OR status = :status
+                WHERE (:status IS NULL OR status = :status)
+                  AND (:owner IS NULL OR owner = :owner)
                 ORDER BY created_at DESC, seq DESC
                 LIMIT :limit
                 """,
-                {"status": status, "limit": limit},
+                {"status": status, "limit": limit, "owner": owner},
             ).fetchall()
         return [_row_to_job(row) for row in rows]
+
+    # -- owners -----------------------------------------------------------------------
+
+    @property
+    def database(self) -> Database:
+        return self._db
+
+    def get_owned(self, job_id: str, owner: str) -> Job | None:
+        """``get``, but None unless the job belongs to ``owner``."""
+        job = self.get(job_id)
+        return job if job is not None and job.owner == owner else None
+
+    def fail_revoked_queued(self, owner: str) -> list[Job]:
+        """Fail and purge the owner's queued delivery-free jobs: the token was revoked."""
+        now = _to_db(self._now())
+        with self._db.transaction() as conn:
+            rows = conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'failed', error = :error, purged_at = :now,
+                    initial_prompt = NULL, dedupe_key = 'purged:' || id,
+                    lease_token = NULL, updated_at = :now
+                WHERE owner = :owner AND status = 'queued' AND delivery = 'none'
+                RETURNING *
+                """,
+                {"error": REVOKED_JOB_ERROR, "now": now, "owner": owner},
+            ).fetchall()
+        return sorted((_row_to_job(r) for r in rows), key=lambda j: j.created_at)
+
+    def unpurged_finished(self, owner: str) -> list[Job]:
+        """The owner's finished delivery-free jobs that are not purged yet, by seq."""
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE delivery = 'none' AND owner = :owner AND purged_at IS NULL
+                  AND status IN ('done', 'failed', 'skipped')
+                ORDER BY seq
+                """,
+                {"owner": owner},
+            ).fetchall()
+        return [_row_to_job(r) for r in rows]
+
+    def running_count(self, owner: str) -> int:
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT count(*) AS n FROM jobs WHERE owner = ? AND status = 'running'",
+                (owner,),
+            ).fetchone()
+        return int(row["n"])
 
 
 def open_job_store(settings: Settings, *, clock: Clock = utc_now) -> JobStore:

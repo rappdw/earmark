@@ -85,7 +85,7 @@ Update this table when a step passes verification. Each step is one commit title
 | 37b | Summaries II: the local model servers | 37a | done |
 | 38 | Mail sign-in with OAuth (XOAUTH2) from a mail file | 37b | done |
 | 39 | Two-channel calls on /v1, and whoami | 38 | done |
-| 40 | A token for each person on /v1 | 39 | todo |
+| 40 | A token for each person on /v1 | 39 | done |
 
 Steps 01–05 are strictly sequential and end with a walking skeleton: the whole pipeline
 running end to end on fakes. After that, each step replaces one fake with a real

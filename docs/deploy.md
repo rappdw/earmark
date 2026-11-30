@@ -1234,13 +1234,52 @@ job and the worker warns at startup. The exact rules are in
 
 ### 20.8 Checking the token
 
-`GET /v1/whoami` answers `{"label":"operator","api_version":"1.2"}` for a good token and 401
-for a wrong one. It creates nothing and touches no job, so a client can call it to check its
+`GET /v1/whoami` answers `{"label":"operator","api_version":"1.3"}` for a good token (a
+person's token answers its own label, section 20.9) and 401 for a wrong one. It creates nothing and touches no job, so a client can call it to check its
 token and to see which version of the API it is talking to:
 
 ```bash
 curl -s -H "Authorization: Bearer $EARMARK_API_TOKEN" http://127.0.0.1:8787/v1/whoami
 ```
+
+### 20.9 A token for each person
+
+`EARMARK_API_TOKEN` is the operator's. Other people each get a token of their own, which works
+on `/v1` only and sees only that person's jobs. The `earmark token` commands read and write the
+server's own database, so run them where it is, and never against a client-mode
+`EARMARK_API_URL`:
+
+```bash
+docker compose exec api earmark token add alex
+```
+
+Under systemd, run it as the service user with the service's environment, for example
+`sudo -u earmark ... earmark token add alex`.
+
+- **Issuing.** The token is printed once, on its own line, and earmark keeps only its hash, so
+  a lost token is rotated, not recovered. A label is 1 to 32 characters of `a-z`, `0-9` and
+  `-`; `operator` is reserved.
+- **Giving it to someone safely.**
+  - Hand it over end-to-end encrypted, or in person: for example AirDrop to their device, or a
+    message in an end-to-end encrypted app that you delete afterwards.
+  - Never send it by email or SMS, and never paste it into a shared document.
+  - The person pastes it into the app, which keeps it in the device's Keychain.
+  - Avoid keeping it in shell history or a file, and clear the terminal afterwards.
+  - Their device also needs the WireGuard profile of section 6.1.2.
+- **Rotating.** `earmark token rotate alex`, then give the new token to its holder. The old one
+  stops at once and the jobs stay.
+- **Revoking.**
+  - `earmark token revoke alex` stops the token and deletes alex's jobs. Queued jobs fail, and
+    running jobs are deleted by the worker when they end.
+  - `--keep-jobs` keeps them on disk, unreachable through any token.
+  - Running `revoke alex` again later deletes the kept jobs.
+  - A revoked label can be added again, as a new token that cannot see the old jobs.
+- **Listing.** `earmark token list` shows labels, status and times, never a token.
+- **What a person token can do.** `/v1` only: anything else except `/healthz` is 403. Only its
+  holder's jobs are visible to it. The operator's token cannot see them either, on `/v1` or on
+  the unversioned routes. Two people who send the same audio each get a job and a transcription.
+- **What it does not hide.** Whoever administers the host can read `EARMARK_DATA_DIR`: every
+  job row and every transcript. A remote ASR server, if configured, receives everyone's audio.
 
 ## 21. Summaries on a local model
 

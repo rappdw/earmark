@@ -850,8 +850,8 @@ def test_call_delete_removes_late_sharer_keys(tmp_path: Path) -> None:
         store = v1.jobs
         original = store.purge_group
 
-        def group_then_finish(job_id: str) -> Any:
-            group = original(job_id)
+        def group_then_finish(job_id: str, **kwargs: Any) -> Any:
+            group = original(job_id, **kwargs)
             late = v1.submit_call(b, d)  # shares b; finishes after the group was read
             v1.run()
             assert late
@@ -879,11 +879,11 @@ def test_whoami(tmp_path: Path) -> None:
         for _ in range(5):
             response = v1.client.get("/v1/whoami")
             assert response.status_code == 200
-            assert response.json() == {"label": "operator", "api_version": "1.2"}
+            assert response.json() == {"label": "operator", "api_version": "1.3"}
             assert response.headers["Cache-Control"] == "no-store"
             assert list(response.json()) == ["label", "api_version"]
         assert _state(v1) == before
-        assert API_V1_VERSION == "1.2"
+        assert API_V1_VERSION == "1.3"
         assert v1.client.get("/v1/whoami").json()["api_version"] == API_V1_VERSION
         wrong = v1.client.get("/v1/whoami", headers={"Authorization": "Bearer not-the-token"})
         assert wrong.status_code == 401

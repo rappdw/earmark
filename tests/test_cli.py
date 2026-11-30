@@ -1109,7 +1109,7 @@ def test_cli_commands_are_exactly() -> None:
         "resolve",
         "transcribe",
     }
-    assert app.registered_groups == []
+    assert [g.name for g in app.registered_groups] == ["token"]
 
 
 def _row_count(path: Path) -> int:

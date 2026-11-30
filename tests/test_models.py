@@ -887,3 +887,24 @@ def test_call_fields_default_and_inherited_rules() -> None:
         CallFields(initial_prompt="x" * (MAX_INITIAL_PROMPT_CHARS + 1))
     with pytest.raises(ValidationError, match="extra_forbidden"):
         CallFields.model_validate({"to": "x"})
+
+
+def test_decode_key_per_owner() -> None:
+    owner = "a" * 32
+    assert decode_key(SHA, DecodeOptions(owner="operator")) == "d42fe62736ec2972c0de"
+    keyed = decode_key(SHA, DecodeOptions(owner=owner))
+    assert keyed != decode_key(SHA, DecodeOptions())
+    assert keyed != decode_key(SHA, DecodeOptions(owner="b" * 32))
+    assert is_episode_key(keyed)
+    with pytest.raises(ValidationError):
+        DecodeOptions(owner="Alex")
+
+
+def test_job_owner_rules() -> None:
+    job = make_job()
+    assert job.owner == "operator"
+    assert job.decode_options() is None  # a mail job
+    with pytest.raises(ValidationError, match="mail job belongs to the operator"):
+        make_job().model_validate({**job.model_dump(), "owner": "a" * 32})
+    with pytest.raises(ValidationError):
+        make_job().model_validate({**job.model_dump(), "owner": "nobody"})

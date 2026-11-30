@@ -13,11 +13,19 @@ from typing import Any
 import pytest
 
 from earmark.fakes import FakeMailer, FakeNotifier, make_fake_backends
+from earmark.jobs import NewJob
 from earmark.models import Episode, Job
 from earmark.pipeline.runner import Pipeline
 from earmark.pipeline.stages import OutgoingMail
 from earmark.pipeline.worker import Heartbeat, Worker, heartbeat_interval
-from tests.factories import make_episode, new_podcast_job, new_upload_job, new_url_job
+from earmark.tokens import REVOKED_JOB_ERROR, TokenStore
+from tests.factories import (
+    make_episode,
+    new_podcast_job,
+    new_upload_job,
+    new_url_job,
+    new_v1_job,
+)
 from tests.llm_stub import CHAT, LlmStub, StubReply, chat_completion, script_for
 from tests.pipeline_env import (
     CANON,
@@ -583,3 +591,53 @@ def test_summary_sigterm_during_the_call_releases_the_job(tmp_path: Path) -> Non
     assert (job.status, job.attempts, job.stage) == ("queued", 0, "summarize")
     assert fakes.summarizer.call_count == 0
     assert env.staging.upload_path(queued.upload_file or "").is_file()  # kept for the next run
+
+
+# -- step 40: the sweep of revoked tokens ---------------------------------------------------
+
+
+def _revoked_owner(env: PipelineEnv) -> str:
+    tokens = TokenStore(env.jobs.database)
+    found = tokens.lookup(tokens.add("alex"))
+    assert found is not None
+    tokens.revoke("alex", keep_jobs=False)
+    return found.principal.owner
+
+
+def test_worker_sweeps_a_job_enqueued_after_revocation(tmp_path: Path) -> None:
+    env = make_env(tmp_path)
+    owner = _revoked_owner(env)
+    staged = env.staging.stage_document(b"x", "mp3")
+    job = env.jobs.enqueue(
+        NewJob(
+            source="upload",
+            to=None,
+            upload_file=staged.name,
+            content_sha256=staged.sha256,
+            delivery="none",
+            owner=owner,
+        )
+    ).job
+    assert (tmp_path / "data" / "uploads" / staged.name).exists()
+    assert env.worker.run_once() is None  # nothing was claimed
+    swept = _stored(env, job)
+    assert swept.status == "failed"
+    assert swept.error == REVOKED_JOB_ERROR
+    assert swept.purged_at is not None
+    assert not (tmp_path / "data" / "uploads" / staged.name).exists()
+
+
+def test_worker_sweeps_a_requeued_stale_job(tmp_path: Path) -> None:
+    env = make_env(tmp_path, lease_s=10)
+    tokens = TokenStore(env.jobs.database)
+    found = tokens.lookup(tokens.add("alex"))
+    assert found is not None
+    job = env.jobs.enqueue(replace(new_v1_job(), owner=found.principal.owner)).job
+    assert env.jobs.claim_next() is not None  # running, then its worker stops responding
+    tokens.revoke("alex", keep_jobs=False)
+    env.clock.advance(11)
+    assert env.worker.run_once() is None  # requeued by requeue_stale, then swept
+    swept = _stored(env, job)
+    assert swept.status == "failed"
+    assert swept.error == REVOKED_JOB_ERROR
+    assert swept.purged_at is not None

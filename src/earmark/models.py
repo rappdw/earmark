@@ -9,6 +9,7 @@ import json
 import math
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Final, Literal, Self
 
@@ -190,6 +191,21 @@ Sha256Hex = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 UploadFileName = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}\.[a-z0-9]{1,5}$")]
 Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
+OPERATOR_OWNER: Final = "operator"
+OPERATOR_LABEL: Final = "operator"
+OwnerId = Annotated[str, StringConstraints(pattern=r"^(operator|[0-9a-f]{32})$")]
+
+
+@dataclass(frozen=True, slots=True)
+class Principal:
+    """Who a request's token belongs to: the label for logs and whoami, the owner for jobs."""
+
+    label: str
+    owner: str
+
+
+OPERATOR_PRINCIPAL: Final = Principal(OPERATOR_LABEL, OPERATOR_OWNER)
+
 
 def utc_now() -> datetime:
     """The default Clock."""
@@ -361,6 +377,7 @@ class DecodeOptions(Model):
 
     initial_prompt: str | None = None
     language: str | None = None
+    owner: OwnerId = OPERATOR_OWNER  # scopes the cache only; no engine reads it
 
 
 class V1UploadFields(Model):
@@ -479,8 +496,11 @@ def decode_key(content_sha256: str, options: DecodeOptions) -> str:
     """Key of the transcript of this audio made with these options (20 hex)."""
     if re.fullmatch("[0-9a-f]{64}", content_sha256) is None:
         raise ValueError("content_sha256 must be 64 lower-case hex characters")
+    parts: list[str | None] = ["v1", content_sha256, options.initial_prompt, options.language]
+    if options.owner != OPERATOR_OWNER:
+        parts.append("owner:" + options.owner)
     payload = json.dumps(
-        ["v1", content_sha256, options.initial_prompt, options.language],
+        parts,
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -637,12 +657,15 @@ class Job(Model):
     far_upload_file: UploadFileName | None = None  # call: the far channel's staged file
     far_content_sha256: Sha256Hex | None = None  # call: sha256 of the far channel's bytes
     harmonize: bool | None = None  # call only
+    owner: OwnerId = OPERATOR_OWNER  # the token holder who made a /v1 job
 
     def decode_options(self) -> DecodeOptions | None:
         """None for a mail job or a summary, else the options of this /v1 job."""
         if self.delivery == "mail" or self.kind == "summary":
             return None
-        return DecodeOptions(initial_prompt=self.initial_prompt, language=self.language)
+        return DecodeOptions(
+            initial_prompt=self.initial_prompt, language=self.language, owner=self.owner
+        )
 
     @model_validator(mode="after")
     def _delivery_rules(self) -> Self:
@@ -662,6 +685,8 @@ class Job(Model):
             or self.purged_at is not None
         ):
             raise ValueError("only a delivery-free job has decode options or a purge")
+        if self.delivery == "mail" and self.owner != OPERATOR_OWNER:
+            raise ValueError("a mail job belongs to the operator")
         return self
 
     @model_validator(mode="after")

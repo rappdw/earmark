@@ -74,6 +74,8 @@ Since step 39 it also takes `POST /v1/calls`: the two channels of a call recordi
 operator's microphone, and `far`, the call), transcribed one after the other, with a silent
 channel skipped and the near copies of the remote speech dropped from the merged transcript,
 and `GET /v1/whoami`, which checks a token without creating anything.
+Since step 40 the operator can give each person a token of their own (`earmark token add`):
+it works on `/v1` only, and each person's jobs, dedupe and transcripts are theirs alone.
 The contract is [contract/api-v1.md](contract/api-v1.md); [docs/deploy.md](docs/deploy.md)
 section 20 says how to reach it, what to send and what a delete removes, and section 21
 how to run the model server.
@@ -192,6 +194,10 @@ Run them as `uv run earmark <command>`.
 | `submit <url-or-file> --to <address> [--instructions] [--title]` | Enqueue a transcription, the same way `POST /transcriptions` does. |
 | `jobs [<job_id>] [--status] [--limit] [--json]` | List recent jobs, newest first, or show one job. |
 | `transcript <job_id> [--format]` | Print a job's transcript from the cache: the note as mailed (the default), `text` or `json`. |
+| `token add <label>` | Issue a `/v1` token for a person; printed once, only its hash is kept. Runs on the server's own database. |
+| `token rotate <label>` | Replace a person's token; the old one stops at once and the jobs stay. |
+| `token revoke <label> [--keep-jobs]` | Stop a person's token and delete their jobs, or keep them with `--keep-jobs`. |
+| `token list` | Show the people's tokens: labels, status and times, never a token. |
 | `resolve <url>` | Resolve an episode URL to its feed, GUID, and audio URL. |
 | `transcribe <file> [--json]` | Transcribe a local audio file and print the result. |
 | `doctor [--online]` | Check the configuration, directories, database, backends, and credentials. |

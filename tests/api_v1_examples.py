@@ -16,6 +16,7 @@ import pytest
 from earmark.fakes import FakeSummarizer, FakeTranscriber, make_fake_backends
 from earmark.models import Segment
 from earmark.pipeline.stages import Backends
+from earmark.tokens import TokenStore
 from tests.calls_env import CallEnv, key
 from tests.multipart_helpers import audio
 from tests.pipeline_env import BlockingTranscriber, PipelineEnv
@@ -39,6 +40,8 @@ EXAMPLE_NAMES = (
     "call-transcript-json",
     "call-transcript-text",
     "whoami",
+    "whoami-person",
+    "forbidden",
 )
 START = datetime(2026, 11, 28, 9, 0, tzinfo=UTC)
 JOB_ID = "3f9c2a7e5b1d4c8e9a6f0b2d4e6a8c01"
@@ -143,6 +146,11 @@ def _call_examples(v1: CallEnv, monkeypatch: pytest.MonkeyPatch, out: dict[str, 
     out["call-transcript-json"] = v1.transcript(CALL_JOB_ID, "json").text
     out["call-transcript-text"] = v1.transcript(CALL_JOB_ID, "text").text
     out["whoami"] = v1.client.get("/v1/whoami").text
+    # After the examples above, so their ids and times are unchanged.
+    token = TokenStore(v1.jobs.database).add("alex")
+    person = {"Authorization": f"Bearer {token}"}
+    out["whoami-person"] = v1.client.get("/v1/whoami", headers=person).text
+    out["forbidden"] = v1.client.get("/jobs", headers=person).text
 
 
 # The seven bodies of contract/api-v1.md as step 36 shipped it (version 1.0), frozen: JSON
@@ -274,4 +282,62 @@ STEP37_EXAMPLES: Final[dict[str, Any]] = {
         "text": "## Decisions\n\n- Ship the roadmap in March.\n",
         "warnings": [],
     },
+}
+
+
+# The six bodies of contract/api-v1.md as step 39 shipped it (version 1.2), frozen: the five
+# call examples and whoami. The test of version 1.3 checks that each still holds.
+STEP39_EXAMPLES: Final[dict[str, Any]] = {
+    "call-accepted": {"job_id": "5c8d2b7a1e3f4a6b9c0d2e4f6a8b1c3d", "status": "queued"},
+    "call-job-done": {
+        "job_id": "5c8d2b7a1e3f4a6b9c0d2e4f6a8b1c3d",
+        "kind": "call",
+        "status": "done",
+        "stage": "transcribe",
+        "error": None,
+        "created_at": "2026-11-30T09:00:00Z",
+        "updated_at": "2026-11-30T09:20:05Z",
+        "language": "en",
+        "duration_s": 12.0,
+        "purged_at": None,
+    },
+    "call-transcript-json": {
+        "job_id": "5c8d2b7a1e3f4a6b9c0d2e4f6a8b1c3d",
+        "language": "en",
+        "duration_s": 12.0,
+        "segments": [
+            {"start": 0.0, "end": 4.0, "text": "Good morning, everyone.", "channel": "near"},
+            {
+                "start": 4.2,
+                "end": 8.5,
+                "text": "So the migration lands on Friday.",
+                "channel": "far",
+            },
+            {"start": 8.6, "end": 12.0, "text": "Great, see you then.", "channel": "far"},
+        ],
+        "warnings": [],
+        "channels": {
+            "near": {
+                "status": "transcribed",
+                "reason": None,
+                "language": "en",
+                "duration_s": 8.4,
+                "peak_dbfs": -6.0,
+            },
+            "far": {
+                "status": "transcribed",
+                "reason": None,
+                "language": "en",
+                "duration_s": 12.0,
+                "peak_dbfs": -12.0,
+            },
+        },
+        "harmonize": {"enabled": True, "dropped": 1},
+    },
+    "call-transcript-text": (
+        "[00:00:00] near: Good morning, everyone.\n"
+        "[00:00:04] far: So the migration lands on Friday.\n"
+        "[00:00:08] far: Great, see you then.\n"
+    ),
+    "whoami": {"label": "operator", "api_version": "1.2"},
 }

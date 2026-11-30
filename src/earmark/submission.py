@@ -9,7 +9,10 @@ from dataclasses import dataclass
 
 from earmark.jobs import Enqueued, JobStore, NewJob
 from earmark.models import (
+    OPERATOR_OWNER,
+    OPERATOR_PRINCIPAL,
     CallFields,
+    Principal,
     SummaryFields,
     TranscriptionRequest,
     UploadFields,
@@ -22,6 +25,11 @@ from earmark.staging import StagedUpload, Staging
 from earmark.youtube.links import video_id_from_canonical
 
 logger = logging.getLogger(__name__)
+
+
+def _for(principal: Principal) -> str:
+    """The enqueue line's ending: nothing for the operator, else the person's label."""
+    return "" if principal.owner == OPERATOR_OWNER else f" for {principal.label}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +91,14 @@ class Intake:
         self._log(enqueued, f"upload of {staged.size} bytes", fields.to, fields.instructions)
         return enqueued
 
-    def submit_v1(self, fields: V1UploadFields, staged: StagedUpload, /) -> Enqueued:
+    def submit_v1(
+        self,
+        fields: V1UploadFields,
+        staged: StagedUpload,
+        /,
+        *,
+        principal: Principal = OPERATOR_PRINCIPAL,
+    ) -> Enqueued:
         """Enqueue a delivery-free upload. Deletes ``staged`` when this raises or finds an
         existing job. No recipient check: nothing is sent."""
         try:
@@ -97,6 +112,7 @@ class Intake:
                     delivery="none",
                     initial_prompt=fields.initial_prompt,
                     language=fields.language,
+                    owner=principal.owner,
                 )
             )
         except BaseException:
@@ -105,14 +121,23 @@ class Intake:
         if not enqueued.created:
             self.staging.release_staged(staged)
         logger.info(
-            "enqueued job %s: upload of %d bytes, no delivery (created=%s)",
+            "enqueued job %s: upload of %d bytes, no delivery (created=%s)%s",
             enqueued.job.id,
             staged.size,
             enqueued.created,
+            _for(principal),
         )
         return enqueued
 
-    def submit_call(self, fields: CallFields, near: StagedUpload, far: StagedUpload, /) -> Enqueued:
+    def submit_call(
+        self,
+        fields: CallFields,
+        near: StagedUpload,
+        far: StagedUpload,
+        /,
+        *,
+        principal: Principal = OPERATOR_PRINCIPAL,
+    ) -> Enqueued:
         """Enqueue a call. Deletes both staged files when this raises or finds an existing
         job. No recipient check: nothing is sent."""
         try:
@@ -130,6 +155,7 @@ class Intake:
                     delivery="none",
                     initial_prompt=fields.initial_prompt,
                     language=fields.language,
+                    owner=principal.owner,
                 )
             )
         except BaseException:
@@ -140,16 +166,19 @@ class Intake:
             self.staging.release_staged(near)
             self.staging.release_staged(far)
         logger.info(
-            "enqueued job %s: call of %d and %d bytes, harmonize %s, no delivery (created=%s)",
+            "enqueued job %s: call of %d and %d bytes, harmonize %s, no delivery (created=%s)%s",
             enqueued.job.id,
             near.size,
             far.size,
             "on" if fields.harmonize else "off",
             enqueued.created,
+            _for(principal),
         )
         return enqueued
 
-    def submit_summary(self, fields: SummaryFields, /) -> Enqueued:
+    def submit_summary(
+        self, fields: SummaryFields, /, *, principal: Principal = OPERATOR_PRINCIPAL
+    ) -> Enqueued:
         """Stage the input and enqueue a summary job. Deletes the staged file when this
         raises or finds an existing job. No recipient check: nothing is sent."""
         staged = self.staging.stage_document(summary_input_bytes(fields), "json")
@@ -163,6 +192,7 @@ class Intake:
                     upload_name=None,
                     content_sha256=staged.sha256,
                     delivery="none",
+                    owner=principal.owner,
                 )
             )
         except BaseException:
@@ -172,11 +202,12 @@ class Intake:
             self.staging.release_staged(staged)
         logger.info(
             "enqueued job %s: summary of %d transcript and %d instructions characters, "
-            "no delivery (created=%s)",
+            "no delivery (created=%s)%s",
             enqueued.job.id,
             len(fields.transcript),
             len(fields.instructions),
             enqueued.created,
+            _for(principal),
         )
         return enqueued
 

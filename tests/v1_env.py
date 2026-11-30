@@ -16,12 +16,18 @@ from earmark.fakes import FakeBackends, FakeTranscriber, make_fake_backends
 from earmark.jobs import JobStore
 from earmark.models import Job, Segment
 from earmark.pipeline.stages import Backends, Mailer, Notifier, OutgoingMail
+from earmark.tokens import TokenStore
 from tests.factories import MutableClock
 from tests.multipart_helpers import audio
 from tests.pipeline_env import PipelineEnv, make_env
 
 TOKEN = "v1-test-token-9d2c"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+def person_headers(jobs: JobStore, label: str) -> dict[str, str]:
+    """Issue a person token for ``label`` and return the headers that carry it."""
+    return {"Authorization": f"Bearer {TokenStore(jobs.database).add(label)}"}
 
 
 class CalledError(BaseException):
@@ -78,18 +84,24 @@ class V1Env:
         payload: bytes | None = None,
         filename: str = "meeting.flac",
         content_type: str = "audio/flac",
+        headers: dict[str, str] | None = None,
         **fields: Any,
     ) -> Any:
         return self.client.post(
             "/v1/transcriptions",
             files={"file": (filename, audio(64) if payload is None else payload, content_type)},
             data=fields,
+            headers=headers,
         )
 
     def submit(self, **kwargs: Any) -> str:
         response = self.post(**kwargs)
         assert response.status_code == 202, response.text
         return str(response.json()["job_id"])
+
+    def person(self, label: str) -> dict[str, str]:
+        """The headers of a newly issued person token."""
+        return person_headers(self.jobs, label)
 
     def run(self) -> Job:
         job = self.env.worker.run_once()
@@ -102,9 +114,11 @@ class V1Env:
             done.append(job)
         return done
 
-    def transcript(self, job_id: str, fmt: str | None = None) -> Any:
+    def transcript(
+        self, job_id: str, fmt: str | None = None, *, headers: dict[str, str] | None = None
+    ) -> Any:
         suffix = "" if fmt is None else f"?format={fmt}"
-        return self.client.get(f"/v1/jobs/{job_id}/transcript{suffix}")
+        return self.client.get(f"/v1/jobs/{job_id}/transcript{suffix}", headers=headers)
 
 
 @contextmanager

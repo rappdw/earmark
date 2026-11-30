@@ -5,6 +5,7 @@ import json
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import httpx2
 import pytest
@@ -956,3 +957,101 @@ def test_summary_enqueue_log_line(tmp_path: Path, log_stream: io.StringIO) -> No
         f"enqueued job {job_id}: summary of 30 transcript and 12 instructions characters, "
         "no delivery (created=False)"
     )
+
+
+# -- person tokens (step 40) ---------------------------------------------------------------
+
+
+def test_person_enqueue_log_line(tmp_path: Path, log_stream: io.StringIO) -> None:
+    from tests.v1_env import v1_env
+
+    with v1_env(tmp_path) as v1:
+        headers = v1.person("alex")
+        job_id = str(v1.post(headers=headers, payload=b"ID3" + bytes(61)).json()["job_id"])
+    lines = [ln for ln in log_stream.getvalue().splitlines() if "enqueued job" in ln]
+    assert len(lines) == 1
+    assert lines[0].endswith(
+        f"enqueued job {job_id}: upload of 64 bytes, no delivery (created=True) for alex"
+    )
+
+
+def test_person_tokens_leak_nothing(tmp_path: Path, log_stream: io.StringIO) -> None:
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from typer.testing import CliRunner
+
+    from earmark.cli import app
+    from earmark.tokens import token_sha256
+    from tests.calls_env import call_env
+    from tests.wav_helpers import square, wav_bytes
+
+    runner = CliRunner()
+    collected: list[str] = []
+
+    def cli(*args: str) -> str:
+        result = runner.invoke(app, ["token", *args])
+        configure_logging("DEBUG", (), stream=log_stream)  # the command replaced the handler
+        assert result.exit_code == 0, result.stderr
+        collected.extend((result.stderr, result.stdout if args[0] == "list" else ""))
+        return result.stdout
+
+    def seen(response: Any) -> Any:
+        collected.append(response.text)
+        collected.append(repr(sorted(response.headers.items())))
+        return response
+
+    summaries = {"llm_backend": "fake", "llm_model": "example-model"}
+    with call_env(tmp_path, settings_overrides=summaries) as v1:
+        first = cli("add", "alex").strip()
+        second = cli("rotate", "alex").strip()
+        for token in (first, second):
+            assert token.startswith("earmark_")
+        old = {"Authorization": f"Bearer {first}"}
+        new = {"Authorization": f"Bearer {second}"}
+        client = v1.client
+        assert seen(client.get("/v1/whoami", headers=old)).status_code == 401
+        operator_job = v1.submit(payload=wav_bytes(square(9000)))
+        job = seen(v1.post(headers=new, payload=wav_bytes(square(9001)))).json()["job_id"]
+        seen(v1.post_call(wav_bytes(square(9002)), wav_bytes(square(9003)), headers=new))
+        body = json.dumps({"transcript": "t", "instructions": "i"}).encode()
+        seen(
+            client.post(
+                "/v1/summaries",
+                content=body,
+                headers={**new, "Content-Type": "application/json"},
+            )
+        )
+        v1.run_all()
+        for path in (f"/v1/jobs/{job}", f"/v1/jobs/{job}/transcript", "/v1/whoami"):
+            assert seen(client.get(path, headers=new)).status_code == 200
+        assert seen(client.get("/jobs", headers=new)).status_code == 403
+        assert seen(client.get(f"/v1/jobs/{operator_job}", headers=new)).status_code == 404
+        assert seen(client.delete(f"/v1/jobs/{job}", headers=new)).status_code == 200
+        pending = seen(v1.post(headers=new, payload=wav_bytes(square(9004)))).json()["job_id"]
+        cli("revoke", "alex")
+        assert seen(client.get("/v1/whoami", headers=new)).status_code == 401
+        v1.env.worker.run_once()
+        cli("list")
+        with closing(sqlite3.connect(v1.data_dir / "earmark.db")) as conn:
+            (owner,) = conn.execute("SELECT owner FROM tokens").fetchone()
+        for job_id in (job, pending):
+            stored = v1.jobs.get(job_id)
+            assert stored is not None
+            collected.append(str(stored.error))
+            collected.extend(stored.warnings)
+    logs = log_stream.getvalue()
+    text = "\n".join([logs, *collected])
+    for token in (first, second):
+        assert token not in text
+        random_part = token[len("earmark_") :]
+        for i in range(len(random_part) - 7):
+            assert random_part[i : i + 8] not in text, "a window of a token leaked"
+        digest = token_sha256(token)
+        assert digest not in text
+        assert digest[:16] not in text
+    assert " for alex" in logs
+    assert "revoked token (alex)" in logs
+    assert "token alex may use only /v1" in logs
+    assert owner not in logs

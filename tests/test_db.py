@@ -350,10 +350,10 @@ def test_fresh_database_identity(tmp_path: Path) -> None:
     path = tmp_path / "earmark.db"
     db = open_database(path)
     assert db.identity() == (APPLICATION_ID, SCHEMA_VERSION)
-    assert SCHEMA_VERSION == 7
+    assert SCHEMA_VERSION == 8
     with db.connect() as conn:
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    assert names == {"jobs"}
+    assert names == {"jobs", "tokens"}
     assert Database(path).migrate() == 0
     assert open_database(path).identity() == (APPLICATION_ID, SCHEMA_VERSION)
 
@@ -371,7 +371,7 @@ def test_empty_migrations_still_stamp(tmp_path: Path) -> None:
         (0, 0, None),
         (0, 2, LegacyDatabaseError),
         (APPLICATION_ID, 0, None),
-        (APPLICATION_ID, 7, None),
+        (APPLICATION_ID, 8, None),
         (0x12345678, 0, ForeignDatabaseError),
         (0x12345678, 3, ForeignDatabaseError),
     ],
@@ -573,10 +573,10 @@ def test_migration_0004_keeps_active_dedupe(tmp_path: Path) -> None:
         _insert_row(conn, "c" * 32, "youtube", status="done", dedupe_key="same")
 
 
-def test_schema_version_is_7() -> None:
-    assert SCHEMA_VERSION == 7
-    assert MIGRATIONS[-1].name == "0007_calls"
-    assert MIGRATIONS[-2].name == "0006_summaries"
+def test_schema_version_is_8() -> None:
+    assert SCHEMA_VERSION == 8
+    assert MIGRATIONS[-1].name == "0008_tokens"
+    assert MIGRATIONS[-2].name == "0007_calls"
 
 
 # -- step 36 ------------------------------------------------------------------------------------
@@ -722,7 +722,7 @@ def test_migration_0006_keeps_rows(tmp_path: Path) -> None:
         before.close()
     assert len(rows_before) == 3
     db = open_database(path)
-    assert db.schema_version() == SCHEMA_VERSION == 7
+    assert db.schema_version() == SCHEMA_VERSION == 8
     with db.connect() as conn:
         rows_after = [tuple(r) for r in conn.execute(_V5_SELECT_ORDERED)]
         assert rows_after == rows_before
@@ -732,6 +732,7 @@ def test_migration_0006_keeps_rows(tmp_path: Path) -> None:
             "far_upload_file",
             "far_content_sha256",
             "harmonize",
+            "owner",
         ]
         _insert_row(
             conn,
@@ -748,7 +749,7 @@ def test_migration_0006_keeps_rows(tmp_path: Path) -> None:
         assert conn.execute("SELECT kind FROM jobs WHERE id = ?", ("d" * 32,)).fetchone()[0] == (
             "summary"
         )
-    assert db.identity() == (APPLICATION_ID, 7)
+    assert db.identity() == (APPLICATION_ID, 8)
 
 
 def test_migration_0006_keeps_active_dedupe(tmp_path: Path) -> None:
@@ -769,3 +770,23 @@ def test_migration_0006_rejects_other_kinds(tmp_path: Path) -> None:
         with pytest.raises(sqlite3.IntegrityError):
             _insert_row(conn, "a" * 32, "apple_podcasts", kind="analysis")
         _insert_row(conn, "b" * 32, "apple_podcasts", kind="ingest")
+
+
+# -- step 40 ------------------------------------------------------------------------------------
+
+
+def test_migration_0008(tmp_path: Path) -> None:
+    path = tmp_path / "earmark.db"
+    old = open_database(path, migrations=MIGRATIONS[:7])
+    with old.connect() as conn:
+        _insert_row(conn, "a" * 32, "apple_podcasts")
+    db = open_database(path)
+    assert db.schema_version() == SCHEMA_VERSION == 8
+    with db.connect() as conn:
+        assert [r["owner"] for r in conn.execute("SELECT owner FROM jobs")] == ["operator"]
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE jobs SET owner = 'x'")
+        conn.execute("UPDATE jobs SET owner = ?", ("c" * 32,))
+        assert {"jobs_by_owner", "tokens_active_label"} <= {
+            r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        }

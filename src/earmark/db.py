@@ -356,6 +356,34 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
             "CREATE INDEX jobs_by_dedupe ON jobs (dedupe_key, status, updated_at)",
         ),
     ),
+    Migration(
+        "0008_tokens",
+        (
+            """
+            CREATE TABLE tokens (
+                seq INTEGER PRIMARY KEY,
+                owner TEXT NOT NULL UNIQUE
+                    CHECK (length(owner) = 32 AND owner NOT GLOB '*[^0-9a-f]*'),
+                label TEXT NOT NULL
+                    CHECK (length(label) BETWEEN 1 AND 32 AND label NOT GLOB '*[^a-z0-9-]*'
+                           AND label != 'operator'),
+                token_sha256 TEXT NOT NULL UNIQUE
+                    CHECK (length(token_sha256) = 64 AND token_sha256 NOT GLOB '*[^0-9a-f]*'),
+                created_at TEXT NOT NULL,
+                rotated_at TEXT,
+                revoked_at TEXT,
+                keep_jobs INTEGER NOT NULL DEFAULT 0 CHECK (keep_jobs IN (0, 1))
+            ) STRICT
+            """,
+            "CREATE UNIQUE INDEX tokens_active_label ON tokens (label) WHERE revoked_at IS NULL",
+            """
+            ALTER TABLE jobs ADD COLUMN owner TEXT NOT NULL DEFAULT 'operator'
+                CHECK (owner = 'operator'
+                       OR (length(owner) = 32 AND owner NOT GLOB '*[^0-9a-f]*'))
+            """,
+            "CREATE INDEX jobs_by_owner ON jobs (owner, status)",
+        ),
+    ),
 )
 SCHEMA_VERSION: Final = len(MIGRATIONS)
 

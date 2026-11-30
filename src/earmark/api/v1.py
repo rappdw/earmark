@@ -6,6 +6,7 @@
 
 import logging
 from collections.abc import Mapping, Sequence
+from functools import partial
 from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -14,7 +15,7 @@ from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from earmark.api.auth import UNAUTHORIZED_DETAIL, WWW_AUTHENTICATE, token_label
+from earmark.api.auth import UNAUTHORIZED_DETAIL, WWW_AUTHENTICATE, token_principal
 from earmark.api.schemas import V1Accepted, V1JobView, V1Whoami, v1_job_view
 from earmark.api.upload import UploadRejected, log_rejection, receive_files, receive_upload
 from earmark.artifacts import ArtifactStore
@@ -26,6 +27,7 @@ from earmark.models import (
     SUMMARY_FIELDS,
     V1_FORM_FIELDS,
     CallFields,
+    Principal,
     SummaryFields,
     V1UploadFields,
 )
@@ -52,7 +54,7 @@ from earmark.v1_jobs import (
 
 logger = logging.getLogger(__name__)
 
-API_V1_VERSION: Final = "1.2"
+API_V1_VERSION: Final = "1.3"
 _UNAVAILABLE_STATUS: Final = {"not_ready": 409, "gone": 410, "unreadable": 500}
 _NO_STORE: Final = {"Cache-Control": "no-store"}
 
@@ -69,6 +71,17 @@ def _validation_detail(
     if missing_body is None:
         return describe_validation_errors(errors, body_fields=body_fields)
     return describe_validation_errors(errors, body_fields=body_fields, missing_body=missing_body)
+
+
+def _principal(request: Request) -> Principal:
+    principal = token_principal(request)
+    if principal is None:  # unreachable behind the middleware
+        raise HTTPException(
+            status_code=401,
+            detail=UNAUTHORIZED_DETAIL,
+            headers={"WWW-Authenticate": WWW_AUTHENTICATE},
+        )
+    return principal
 
 
 def build_v1_router(
@@ -123,7 +136,9 @@ def add_v1_routes(
         except BaseException:
             await run_in_threadpool(writer.abort)
             raise
-        return await run_in_threadpool(intake.submit_v1, fields, staged)
+        return await run_in_threadpool(
+            partial(intake.submit_v1, fields, staged, principal=_principal(request))
+        )
 
     @router.post("/v1/transcriptions", status_code=202)
     async def transcriptions(request: Request) -> Response:
@@ -174,7 +189,9 @@ def add_v1_routes(
             for staged in committed:
                 await run_in_threadpool(staging.release_staged, staged)
             raise
-        return await run_in_threadpool(intake.submit_call, fields, near, far)
+        return await run_in_threadpool(
+            partial(intake.submit_call, fields, near, far, principal=_principal(request))
+        )
 
     @router.post("/v1/calls", status_code=202)
     async def calls(request: Request) -> Response:
@@ -195,14 +212,7 @@ def add_v1_routes(
 
     @router.get("/v1/whoami")
     def whoami(request: Request) -> JSONResponse:
-        label = token_label(request)
-        if label is None:  # unreachable behind the middleware
-            raise HTTPException(
-                status_code=401,
-                detail=UNAUTHORIZED_DETAIL,
-                headers={"WWW-Authenticate": WWW_AUTHENTICATE},
-            )
-        body = V1Whoami(label=label, api_version=API_V1_VERSION)
+        body = V1Whoami(label=_principal(request).label, api_version=API_V1_VERSION)
         return JSONResponse(body.model_dump(mode="json"), headers=_NO_STORE)
 
     async def read_summary_body(request: Request, limits: SummaryLimits) -> SummaryFields:
@@ -242,7 +252,10 @@ def add_v1_routes(
             raise HTTPException(status_code=415, detail=SUMMARY_ONLY_JSON)
         try:
             fields = await read_summary_body(request, summaries)
-            enqueued = await run_in_threadpool(intake.submit_summary, fields)
+            principal = _principal(request)
+            enqueued = await run_in_threadpool(
+                partial(intake.submit_summary, fields, principal=principal)
+            )
         except ClientDisconnect:
             logger.info("client disconnected during the request")
             return Response(status_code=400)  # nobody is listening
@@ -255,8 +268,8 @@ def add_v1_routes(
         )
 
     @router.get("/v1/jobs/{job_id}/summary")
-    def get_summary(job_id: str) -> Response:
-        job = v1_job(store, job_id)
+    def get_summary(job_id: str, request: Request) -> Response:
+        job = v1_job(store, job_id, owner=_principal(request).owner)
         if job is None:
             raise HTTPException(status_code=404, detail=JOB_NOT_FOUND)
         try:
@@ -270,8 +283,8 @@ def add_v1_routes(
         return Response(content=data, media_type=JSON_MEDIA_TYPE, headers=_NO_STORE)
 
     @router.get("/v1/jobs/{job_id}")
-    def get_job(job_id: str) -> JSONResponse:
-        job = v1_job(store, job_id)
+    def get_job(job_id: str, request: Request) -> JSONResponse:
+        job = v1_job(store, job_id, owner=_principal(request).owner)
         if job is None:
             raise HTTPException(status_code=404, detail=JOB_NOT_FOUND)
         return JSONResponse(v1_job_view(job).model_dump(mode="json"), headers=_NO_STORE)
@@ -279,9 +292,10 @@ def add_v1_routes(
     @router.get("/v1/jobs/{job_id}/transcript")
     def get_transcript(
         job_id: str,
+        request: Request,
         fmt: Annotated[V1TranscriptFormat, Query(alias="format")] = "json",
     ) -> Response:
-        job = v1_job(store, job_id)
+        job = v1_job(store, job_id, owner=_principal(request).owner)
         if job is None:
             raise HTTPException(status_code=404, detail=JOB_NOT_FOUND)
         try:
@@ -295,9 +309,10 @@ def add_v1_routes(
         return Response(content=found.data, media_type=found.media_type, headers=_NO_STORE)
 
     @router.delete("/v1/jobs/{job_id}")
-    def delete_job(job_id: str) -> JSONResponse:
+    def delete_job(job_id: str, request: Request) -> JSONResponse:
+        owner = _principal(request).owner
         try:
-            purged = purge_job(store, artifacts, staging, job_id)
+            purged = purge_job(store, artifacts, staging, job_id, owner=owner)
         except JobNotFoundError:
             raise HTTPException(status_code=404, detail=JOB_NOT_FOUND) from None
         except JobActiveError as exc:
@@ -305,7 +320,7 @@ def add_v1_routes(
                 status_code=409, detail=STILL_ACTIVE.format(status=exc.job.status)
             ) from None
         except OSError as exc:
-            job = v1_job(store, job_id)
+            job = v1_job(store, job_id, owner=owner)
             logger.error("job %s: could not delete the files: %s", job_id, type(exc).__name__)
             raise HTTPException(status_code=500, detail=delete_message(job)) from None
         view: V1JobView = v1_job_view(purged)

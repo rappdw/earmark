@@ -1733,6 +1733,27 @@ def test_deploy_doc_calls_and_whoami() -> None:
         assert needle in text, needle
 
 
+def test_deploy_doc_person_tokens() -> None:
+    deploy = read_doc("docs/deploy.md")
+    text = _flat(deploy.split("\n### 20.9 ", 1)[1].split("\n## 21. ", 1)[0])
+    for needle in (
+        "earmark token add alex",
+        "earmark token rotate alex",
+        "earmark token revoke alex",
+        "--keep-jobs",
+        "earmark token list",
+        "docker compose exec api",
+        "sudo -u earmark",
+        "Keychain",
+        "Never send it by email or SMS",
+        "/v1` only",
+        "EARMARK_DATA_DIR",
+        "remote ASR server",
+    ):
+        assert needle in text, needle
+    assert '"api_version":"1.3"' in _flat(section(deploy, "### 20.8 Checking the token"))
+
+
 # --- step 37: summaries -------------------------------------------------------------------
 
 REVERSAL_NOTE = (

@@ -29,6 +29,7 @@ class CallEnv(V1Env):
         content_type: str = "audio/wav",
         far_content_type: str | None = None,
         extra_files: Sequence[tuple[str, bytes]] = (),
+        headers: dict[str, str] | None = None,
         **fields: Any,
     ) -> Any:
         files: list[tuple[str, tuple[str, bytes, str]]] = []
@@ -37,7 +38,7 @@ class CallEnv(V1Env):
         if far is not None:
             files.append(("far", (far_name, far, far_content_type or content_type)))
         files.extend((name, ("x.wav", data, content_type)) for name, data in extra_files)
-        return self.client.post("/v1/calls", files=files, data=fields)
+        return self.client.post("/v1/calls", files=files, data=fields, headers=headers)
 
     def submit_call(self, near: bytes, far: bytes, **kwargs: Any) -> str:
         response = self.post_call(near, far, **kwargs)
