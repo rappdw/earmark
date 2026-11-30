@@ -31,6 +31,12 @@ model.
 with OAuth (XOAUTH2) instead of a password. Its settings live in a mail file in the format
 the operator already uses for the AMAP router's accounts, but in a file of earmark's own.
 
+**Added on 2026-11-30 (steps 39–40).** earshot becomes native Mac and iPhone apps over `/v1`,
+used by the operator and a few family members. Step 39 moves earshot's two-channel merge of a
+call recording into earmark, with a `whoami` route for the apps' setup screen. Step 40 gives
+each person a token of their own, and keeps each person's jobs apart from everyone else's.
+Both contracts were agreed with earshot first, and the operator gave the go.
+
 ## Status
 
 Update this table when a step passes verification. Each step is one commit titled
@@ -78,6 +84,8 @@ Update this table when a step passes verification. Each step is one commit title
 | 37a | Summaries I: summary jobs on a fake model | 36 | done |
 | 37b | Summaries II: the local model servers | 37a | done |
 | 38 | Mail sign-in with OAuth (XOAUTH2) from a mail file | 37b | done |
+| 39 | Two-channel calls on /v1, and whoami | 38 | todo |
+| 40 | A token for each person on /v1 | 39 | todo |
 
 Steps 01–05 are strictly sequential and end with a walking skeleton: the whole pipeline
 running end to end on fakes. After that, each step replaces one fake with a real
@@ -2039,6 +2047,218 @@ released commit, 2026-11-29:
 - doctor reports the offline checks, and `--online` runs against the fakes.
 - The docs tests cover the new deploy section and settings, and the placeholder scan covers
   the new text.
+- `make check` passes.
+
+## Step 39: Two-channel calls on /v1, and whoami
+
+**Goal.** A client sends both channels of a call recording in one request. earmark transcribes
+each channel, skips a dead one, merges the two into one transcript with each segment marked by
+channel, and drops the mic's copy of remote speech. A cheap authenticated route tells a client
+whose token it holds and which API version the server speaks. Contract 1.2, additive.
+
+**Inputs (operator, through earshot, 2026-11-29; agreed with earshot the same day; operator go
+2026-11-30).**
+- A call recording has two channels. `near` is the operator's mic. `far` is a digital tap of
+  the call audio: everyone else, never the operator.
+- Without headphones the mic also hears the remote people through the speakers. Their words
+  are then transcribed twice, and the near copy is wrongly attributed to the operator.
+- earshot removes those duplicates today ("harmonize"), and the operator wants that logic in
+  one place for the new apps.
+- earshot will send 16 kHz mono FLAC.
+- earshot's reference code (`harmonize_channels`, `_norm_text`, the silence skip) was revised
+  after review. Its 16 cases are `tests/fixtures/calls/harmonize.json`, which both projects
+  test against; its sha256 is
+  `cb48664528fca496e508ee32fa6029d16e72a9f6c3cb10056646e5a037829eb5`.
+- The reference code itself is kept outside the repo, at
+  `~/.cache/earmark-step39-ref/earshot_reference.py`, for the planner to read. It is not
+  copied in. Its silence check uses ffmpeg on the original file, which earmark does not have
+  and does not need.
+
+**Build.**
+
+- **`POST /v1/calls`**, multipart like `/v1/transcriptions`.
+  - **Fields:**
+    - `near` and `far`: one audio file each, both required;
+    - `initial_prompt` and `language`: as today, applied to both channels;
+    - `harmonize`: `true` or `false` in any case, `true` when absent.
+  - **Refusals and caps:** any other field, or a missing or repeated file, is 422.
+    `EARMARK_MAX_UPLOAD_MB` applies to each file. Each file is checked for audio as today.
+  - **The answer:** 202 `{"job_id", "status"}` with `Location`.
+  - **Dedupe:** within the window, a request with the same near bytes, far bytes, prompt,
+    language and `harmonize` returns the same job.
+  - **Kind:** the job's `kind` is `call`.
+- **Job view.** `language` is the requested language when one was given. Once the job is done
+  without one, it is the detected language when every transcribed channel agrees, otherwise
+  `null`. `duration_s` is the longer channel.
+- **Silence skip.**
+  - Each channel's peak is measured over its first 300 s, as decoded for transcription
+    (16 kHz mono float).
+  - A channel at or below -70.0 dBFS is skipped, but only when the other channel is above
+    that. If both are at or below it, both are transcribed.
+  - The reason reads `silent (peak -91.0 dB)`, with one decimal. Digital zero reads
+    `silent (no signal)`, with `peak_dbfs` null.
+- **Each channel is transcribed on its own,** with its own detected language. A decode
+  failure on either channel fails the job. The two channels run one after the other in one
+  job.
+- **Merge.** One segment list, sorted by `start`, then `end`, then near before far. Each
+  segment carries `channel`, `near` or `far`. earmark adds no speaker labels.
+- **Harmonize** (when on) drops a near segment that duplicates overlapping far speech. The rule
+  is earshot's revised reference, and the fixture's 16 cases are its examples:
+  - **What is compared.** Far segments with a null `start` are ignored. The rest are ordered
+    by (`start`, `end`), and a null `end` counts as `start`.
+  - **Always kept.** A near segment with blank text is kept, and so is one with
+    `end <= start`; neither is compared. Far segments are never dropped.
+  - **Overlap.** Overlap is strict: segments that only touch do not overlap. The overlap
+    fraction is the sum of the near segment's intersections with every far segment that
+    overlaps it, divided by its duration, and capped at 1.0. Below 0.5, the segment is kept.
+  - **Normalization.** Each text on its own: NFKC, then `casefold()`, then every character
+    for which `str.isalnum()` is false becomes a space, then split on whitespace and join
+    with single spaces.
+  - **The match.** A is the near text, normalized. B is the overlapping far texts in time
+    order, each normalized, blanks dropped, joined with single spaces. It is a match if A
+    and B are both non-empty, and A is a substring of B or
+    `difflib.SequenceMatcher(None, A, B).ratio() >= 0.8`.
+- **Transcript** (`GET /v1/jobs/{id}/transcript`).
+  - **json:** the 1.1 shape, plus `channel` on each segment, plus
+    `"channels": {"near": {...}, "far": {...}}`. Each channel has:
+    - `status`: `transcribed` or `skipped`;
+    - `reason`: `null` or the skip reason;
+    - `language`: `null` when skipped;
+    - `duration_s` and `peak_dbfs`.
+
+    It also adds `"harmonize": {"enabled", "dropped"}`, with no list of the dropped segments.
+  - **text:** one line per segment, `[HH:MM:SS] near: text` or `[HH:MM:SS] far: text`.
+  - A `transcription` job's transcript is unchanged.
+- **Cache.**
+  - Each channel's transcript is cached like a single upload's, under the same key, so it is
+    shared with `/v1/transcriptions` jobs and other call jobs with the same audio and
+    options.
+  - The merge and harmonize are computed per job from the two channel transcripts, so
+    `harmonize` never causes a re-transcription.
+  - Step 40 makes caches per person; nothing here may assume a cache shared across tokens.
+- **DELETE** removes both channels' data and the job's stored prompt. Section 9's sharing
+  rule applies to each channel. An active call job is a 409.
+- **`GET /v1/whoami`.**
+  - It creates nothing and touches no job. It answers 200
+    `{"label": "operator", "api_version": "1.2"}` (step 40 gives other labels), and 401 for
+    a wrong token.
+  - `api_version` is a string. A client may compare it to decide whether a route exists.
+- **Logs.** Logs for a call job follow the `/v1` rule: ids, sizes, timings, peaks, skip
+  reasons and drop counts. No file name, prompt or transcript text.
+- **The contract.** `contract/api-v1.md` becomes 1.2:
+  - the new route and fields, the job kind, the silence and harmonize rules in prose (citing
+    the fixture as the examples), the transcript additions and `whoami`;
+  - the new error texts in section 10, an example in section 12, and a revision row;
+  - a statement that `/healthz` stays unauthenticated.
+
+  The hash pin moves with it. `docs/ARCHITECTURE.md` and `docs/deploy.md` §20 follow.
+- **Schema.** If the job table needs more columns (the second file, `harmonize`, per-channel
+  results), it is a new migration. The planner decides what is stored and what is derived.
+
+**Acceptance.**
+
+- A test runs `tests/fixtures/calls/harmonize.json` as a table, case for case, and the file's
+  sha256 is pinned.
+- Silence skip: tests with generated audio for each case (near silent, far silent, both
+  silent, digital zero) check the reasons, `peak_dbfs`, and that a skipped channel is never
+  sent to the transcriber.
+- A call job runs end to end on the fake transcriber and serves the merged json and text with
+  `channels` and `harmonize`. With `harmonize=false` nothing is dropped, and the channel
+  transcripts are reused without transcribing again.
+- Validation: each refusal of `POST /v1/calls` is tested with its `detail`.
+- Dedupe returns the same job for an identical request and a new one when any part differs.
+- DELETE purges both channels. `/v1/transcriptions` behaves exactly as before, and its
+  existing tests pass unchanged.
+- `whoami` answers as stated and creates nothing.
+- No log line carries a file name, the prompt or transcript text: the marked-values test
+  covers call jobs.
+- The contract text, its hash pin and its examples are updated together, and the 1.1 examples
+  still hold.
+- `make check` passes.
+
+## Step 40: A token for each person on /v1
+
+**Goal.** The operator issues each family member a token of their own for `/v1`, and can
+rotate or revoke one without touching the others. A token sees only its own jobs, and nothing
+a person does can be observed from another person's token. Contract 1.3, additive.
+
+**Inputs (operator, through earshot, 2026-11-29; agreed with earshot; operator go
+2026-11-30).**
+- The earshot apps are used by the operator and a few family members over the operator's
+  WireGuard, at one private HTTPS URL. Each person has their own bearer token, kept in the
+  device Keychain.
+- **Not needed:** quotas, rate limits, a job listing, or self-service.
+- **What must keep working:** the existing `EARMARK_API_TOKEN`, unchanged, for the earshot CLI,
+  the Shortcut and the operator's setup.
+
+**Build.**
+
+- **Tokens.**
+  - Each person token has a label: `[a-z0-9-]`, 1 to 32 characters, unique. `operator` is
+    reserved for `EARMARK_API_TOKEN`.
+  - The token is 256 random bits with a fixed, recognisable prefix.
+  - earmark stores only its SHA-256, in the database, with the label, `created_at` and
+    `revoked_at`. API and worker see a change at once, with no restart. A new migration.
+- **`earmark token`,** run on the Spark (inside the container under compose):
+  - `add <label>` prints the new token once, to stdout, and nowhere else;
+  - `rotate <label>` gives a new token; the old one stops at once, and the person's jobs stay
+    theirs;
+  - `revoke <label> [--keep-jobs]`;
+  - `list` shows labels and times, never a token or a hash.
+
+  A revoked label can be added again; its old jobs stay unreachable.
+- **What a token may do.**
+  - A person token is accepted on `/v1` only. On any other authenticated route it gets 403
+    `this token may use only the /v1 API`.
+  - `/healthz` stays unauthenticated.
+  - The operator token works everywhere, as today.
+- **Ownership.**
+  - Every `/v1` job belongs to the token that created it. Existing jobs belong to `operator`.
+  - GET, transcript, summary and DELETE on another token's job answer 404 `job not found`,
+    byte for byte the same as an unknown id. That includes the operator token: on `/v1` it is
+    one person among the others.
+  - Unversioned jobs are the operator's, as today.
+- **No crossing between people.**
+  - Dedupe is per person.
+  - Transcript caches are per person, with no reuse across people, not even internally,
+    because a cache hit's speed would reveal that someone else had sent the same audio.
+  - Section 9's sharing rule, and step 39's per-channel cache, apply within one person only.
+    One person's DELETE never touches another person's job.
+- **Revocation.**
+  - A revoked token answers 401 `missing or invalid API token`, like a wrong one.
+  - Without `--keep-jobs`, the person's jobs are purged:
+    - finished jobs as DELETE purges them, leaving tombstones;
+    - queued jobs fail with `the token was revoked`, with their staged input removed;
+    - a running job is purged when it ends.
+- **`whoami`** answers the token's own label, and `api_version` `1.3`.
+- **Logs** carry the label. Never a token, any part of one, or its hash.
+- **The contract and docs.**
+  - `contract/api-v1.md` becomes 1.3: per-person tokens as the client sees them (the 404 rule,
+    the per-person dedupe, the 401 after revocation, the 403 off `/v1`, `whoami`), with the
+    hash pin, the examples and a revision row.
+  - `docs/deploy.md` §20 says how to issue, rotate and revoke a token, and how to give one to a
+    family member safely.
+  - `docs/ARCHITECTURE.md`'s security section covers the token store.
+  - `CLAUDE.md`'s secret rule lists person tokens.
+
+**Acceptance.**
+
+- Two person tokens and the operator token, against the fakes:
+  - each sees only its own jobs, and the 404 bodies for another person's job and for an
+    unknown id are identical;
+  - identical uploads from two people make two jobs and two transcriptions;
+  - one person's DELETE leaves the other's job readable.
+- `rotate` stops the old token and keeps the jobs; `revoke` gives 401 and purges as stated
+  (finished, queued and running cases); `--keep-jobs` keeps them.
+- A person token gets 403 on every unversioned route, and `/healthz` needs no token.
+- The `earmark token` commands are tested, including the reserved label, an invalid label, a
+  duplicate, and `list` showing no secret.
+- The marked-values test shows no token, no part of one, and no hash in any log, error or
+  output except the one `add` or `rotate` print.
+- `EARMARK_API_TOKEN` alone behaves exactly as before, and the existing `/v1` tests pass
+  unchanged.
+- The contract text, pin and examples are updated together, and the 1.1 and 1.2 examples
+  still hold.
 - `make check` passes.
 
 ## Backlog

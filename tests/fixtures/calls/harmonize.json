@@ -1,0 +1,87 @@
+{
+  "about": "Speaker-bleed removal cases (earshot harmonize_channels; earmark /v1/calls section 5). Each case: input segments in any order, the expected near segments dropped (by index into input), and why.",
+  "rule": {"min_overlap": 0.5, "ratio": 0.8},
+  "cases": [
+    {"name": "bleed with ASR variance is dropped",
+     "segments": [
+       {"channel": "far",  "start": 10.0, "end": 14.0, "text": " so the migration lands on Friday"},
+       {"channel": "near", "start": 10.1, "end": 13.9, "text": "So the migration lands on Friday."}],
+     "dropped": [1]},
+    {"name": "partial pickup (near is a substring of far) is dropped",
+     "segments": [
+       {"channel": "far",  "start": 10.0, "end": 16.0, "text": " so the migration lands on Friday after the audit"},
+       {"channel": "near", "start": 11.0, "end": 13.0, "text": " migration lands on Friday"}],
+     "dropped": [1]},
+    {"name": "garbled ends still match by ratio",
+     "segments": [
+       {"channel": "far",  "start": 10.0, "end": 14.0, "text": " so the migration lands on Friday"},
+       {"channel": "near", "start": 10.2, "end": 13.8, "text": " the migration land on Friday"}],
+     "dropped": [1]},
+    {"name": "near spanning two far segments matches their joined text",
+     "segments": [
+       {"channel": "far",  "start": 12.0, "end": 14.0, "text": " lands on Friday."},
+       {"channel": "far",  "start": 10.0, "end": 12.0, "text": " So the migration,"},
+       {"channel": "near", "start": 10.0, "end": 14.0, "text": " so the migration lands on Friday"}],
+     "dropped": [2]},
+    {"name": "a long far segment that started long before is still found",
+     "segments": [
+       {"channel": "far",  "start": 0.0,  "end": 100.0, "text": " and that is why we moved the launch to next quarter"},
+       {"channel": "near", "start": 90.0, "end": 93.0,  "text": " moved the launch to next quarter"}],
+     "dropped": [1]},
+    {"name": "punctuation runs collapse to one space",
+     "segments": [
+       {"channel": "far",  "start": 5.0, "end": 7.0, "text": " Well -- okay, then."},
+       {"channel": "near", "start": 5.0, "end": 7.0, "text": " well okay"}],
+     "dropped": [1]},
+    {"name": "non-English bleed is dropped (Unicode-aware normalization)",
+     "segments": [
+       {"channel": "far",  "start": 3.0, "end": 6.0, "text": " 来週の金曜日にリリースします。"},
+       {"channel": "near", "start": 3.1, "end": 5.9, "text": " 来週の金曜日にリリースします"}],
+     "dropped": [1]},
+    {"name": "genuine interjection over someone is kept",
+     "segments": [
+       {"channel": "far",  "start": 10.0, "end": 14.0, "text": " so the migration lands on Friday"},
+       {"channel": "near", "start": 10.5, "end": 12.0, "text": " wait, that clashes with the audit"}],
+     "dropped": []},
+    {"name": "backchannel during far speech is kept",
+     "segments": [
+       {"channel": "far",  "start": 10.0, "end": 14.0, "text": " so the migration lands on Friday"},
+       {"channel": "near", "start": 12.0, "end": 12.6, "text": " Mm-hmm."}],
+     "dropped": []},
+    {"name": "monologue with no far overlap is kept",
+     "segments": [
+       {"channel": "far",  "start": 0.0,  "end": 4.0,  "text": " over to you"},
+       {"channel": "near", "start": 5.0,  "end": 30.0, "text": " over to you, thanks; so the plan is three phases"}],
+     "dropped": []},
+    {"name": "matching words but under half overlapped is kept",
+     "segments": [
+       {"channel": "far",  "start": 10.0, "end": 11.0, "text": " Friday"},
+       {"channel": "near", "start": 10.0, "end": 14.0, "text": " Friday"}],
+     "dropped": []},
+    {"name": "segments that only touch do not overlap",
+     "segments": [
+       {"channel": "far",  "start": 10.0, "end": 12.0, "text": " sounds good"},
+       {"channel": "near", "start": 12.0, "end": 14.0, "text": " sounds good"}],
+     "dropped": []},
+    {"name": "blank near text is kept",
+     "segments": [
+       {"channel": "far",  "start": 10.0, "end": 12.0, "text": " sounds good"},
+       {"channel": "near", "start": 10.0, "end": 12.0, "text": "   "}],
+     "dropped": []},
+    {"name": "zero-duration near segment is kept",
+     "segments": [
+       {"channel": "far",  "start": 10.0, "end": 12.0, "text": " sounds good"},
+       {"channel": "near", "start": 11.0, "end": 11.0, "text": " sounds good"}],
+     "dropped": []},
+    {"name": "far segments are never dropped",
+     "segments": [
+       {"channel": "near", "start": 10.0, "end": 12.0, "text": " sounds good"},
+       {"channel": "far",  "start": 10.0, "end": 12.0, "text": " sounds good"},
+       {"channel": "far",  "start": 10.0, "end": 12.0, "text": " sounds good"}],
+     "dropped": [0]},
+    {"name": "no far channel: nothing to compare, nothing dropped",
+     "segments": [
+       {"channel": "near", "start": 1.0, "end": 2.0, "text": " hello"}],
+     "dropped": []}
+  ]
+}
