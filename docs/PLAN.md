@@ -37,6 +37,12 @@ call recording into earmark, with a `whoami` route for the apps' setup screen. S
 each person a token of their own, and keeps each person's jobs apart from everyone else's.
 Both contracts were agreed with earshot first, and the operator gave the go.
 
+**Added on 2026-12-03 (step 41).** Two things from the first redeploy on the Spark. A bare
+`earmark token add` typed on the host (outside the container) made a database of its own in
+`./data` and put the token there, so the running service never saw it; the token commands must
+never create a database. And every source change rebuilt CUDA CTranslate2 from scratch, because
+its build came after `COPY src` in `Dockerfile.gpu`.
+
 ## Status
 
 Update this table when a step passes verification. Each step is one commit titled
@@ -86,6 +92,7 @@ Update this table when a step passes verification. Each step is one commit title
 | 38 | Mail sign-in with OAuth (XOAUTH2) from a mail file | 37b | done |
 | 39 | Two-channel calls on /v1, and whoami | 38 | done |
 | 40 | A token for each person on /v1 | 39 | done |
+| 41 | Token commands never make a database; CTranslate2 build cached | 40 | todo |
 
 Steps 01–05 are strictly sequential and end with a walking skeleton: the whole pipeline
 running end to end on fakes. After that, each step replaces one fake with a real
@@ -2259,6 +2266,74 @@ a person does can be observed from another person's token. Contract 1.3, additiv
   unchanged.
 - The contract text, pin and examples are updated together, and the 1.1 and 1.2 examples
   still hold.
+- `make check` passes.
+
+## Step 41: Token commands never make a database; CTranslate2 build cached
+
+**Goal.** `earmark token` run in the wrong place fails loudly instead of writing a token to a
+database the service never reads; and a source change no longer rebuilds CUDA CTranslate2.
+
+**Inputs (operator, 2026-12-03).** On the Spark the operator typed `earmark token add dan` on
+the host. The host's earmark used the default `EARMARK_DATA_DIR` (`./data`), created a new
+`earmark.db` there, and stored the token in it; `/v1/whoami` answered 401, and `docker compose
+run --rm worker token list` said `no tokens`. A second `add dan` then said the label was taken,
+in the stray database. Separately, `docker compose build` after a pull spent minutes compiling
+CTranslate2 again although `CT2_VERSION`, `CUDA_ARCH` and the base image had not changed.
+Rejected: having the CLI detect Docker and call `docker compose` itself (it would start other
+programs and guess which deployment was meant).
+
+**Build.**
+
+- **The token commands never create a database.**
+  - `earmark token add|rotate|revoke|list` first check that `EARMARK_DATA_DIR/earmark.db`
+    exists. If it does not, they exit non-zero with nothing created (no directory, no file,
+    no WAL or journal) and a message that names the path it looked for and the setting, and
+    gives the compose form, e.g.:
+    `earmark token: no earmark database at data/earmark.db (EARMARK_DATA_DIR). Under docker
+    compose, run it in the worker container: docker compose run --rm worker token add dan`.
+    The suggested command repeats the user's own subcommand and arguments, except that it never
+    contains a token.
+  - With an existing database the commands behave exactly as in step 40 (schema handling
+    included).
+  - Other commands keep their current behaviour; `serve` and `worker` still create the
+    database.
+- **The commands say which database they used.** `add`, `rotate`, `revoke` and `list` write
+  one line to stderr naming the database path, e.g. `database: /data/earmark.db`. The token
+  `add` and `rotate` print stays the only thing on stdout, as before.
+- **Docs.** `docs/deploy.md` §20 (the token section) and `docs/runbook-spark.md`: run the token
+  commands through the container; the message above; an optional shell alias for the Spark,
+  `alias earmark='docker compose -f <repo>/compose.yaml run --rm worker'`, with its caveat
+  (every `earmark` then runs in a fresh worker container). How to recognise and remove a stray
+  `data/` made by an earlier bare command.
+- **`Dockerfile.gpu`: CTranslate2 is built in its own stage**, from the same pinned CUDA
+  devel image, the same uv and the same uv-managed CPython 3.13.18, that copies nothing from
+  the repo. It builds the C++ library into `/opt/ctranslate2` and the Python wheel, so its
+  layers depend only on the base image, `CT2_VERSION` and `CUDA_ARCH`. A change under `src/`
+  (or to `pyproject.toml`/`uv.lock`) must not invalidate that stage.
+  - The `build` stage keeps its two `uv sync` lines, then copies the wheel from the CT2 stage
+    and does the swap (`uv pip install --no-deps --reinstall`), which stays the last uv command
+    in the file. The runtime copies `/opt/ctranslate2/lib` from the CT2 stage. No `pip
+    install`; no uv at runtime.
+  - The runtime's build-time check (`ctranslate2.__version__`, the `/app/.venv` path, the
+    `/opt/ctranslate2/lib` libraries) and the YouTube check stay as they are.
+  - `docker build --check` (CI) still passes. A test in `tests/test_deploy.py` checks the
+    structure: the CT2 stage has no `COPY` from the build context, the swap comes after the
+    last `uv sync`, and nothing after the swap runs `uv sync`/`uv run`.
+  - `docs/deploy.md` §7 says that a code change now rebuilds only the light layers, and that a
+    new `CT2_VERSION` or `CUDA_ARCH`, or `--no-cache`, rebuilds CTranslate2.
+
+**Acceptance.**
+
+- With no database at `EARMARK_DATA_DIR`, each of `token add|rotate|revoke|list` exits
+  non-zero, prints the message (path, setting, compose form of the same command), and leaves
+  the data directory exactly as it was, including not creating it when it is absent.
+- With an existing database, the step 40 token tests pass unchanged, and each command names the
+  database on stderr while stdout carries only the token for `add` and `rotate`.
+- The marked-values test still shows no token, part of one, or hash anywhere but the one print.
+- The `Dockerfile.gpu` structure test above passes, the existing Dockerfile tests pass, and CI's
+  `docker build --check` passes. That the Spark build is cached across a source change, and the
+  GPU smoke test, are the operator's to confirm on the Spark; the step says so and does not
+  claim them.
 - `make check` passes.
 
 ## Backlog
