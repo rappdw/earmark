@@ -1311,7 +1311,8 @@ the release you install.
   releases cut the middle out of a long prompt without saying so. Set
   `OLLAMA_NUM_PARALLEL=1`, or Ollama reserves memory for several requests at once. Note
   `OLLAMA_KEEP_ALIVE`: a loaded model holds its memory until it expires. earmark sets
-  `num_ctx` itself, from `EARMARK_LLM_CONTEXT_TOKENS`. Set `OLLAMA_NO_CLOUD=1` on the server.
+  `num_ctx` itself, from `EARMARK_LLM_CONTEXT_TOKENS`, on every request, so Ollama's own
+  default context (`OLLAMA_CONTEXT_LENGTH`) never applies to a summary and needs no setting. Set `OLLAMA_NO_CLOUD=1` on the server.
   earmark asks for `<model>:local`, so Ollama never forwards the request to its cloud, and a
   cloud model name (a `:cloud` tag, or a tag ending in `-cloud`) stops earmark at startup.
 - **`llama_cpp`: llama-server.** Set `-c <context>` explicitly and `-np 1`, never
@@ -1346,7 +1347,15 @@ model, for example a language that takes more tokens a character. The job then f
 message that starts `the transcript and instructions do not fit the model's context`, and
 nothing is stored.
 
-### 21.4 Memory on the Spark
+### 21.4 The model, and memory on the Spark
+
+**The model.** The operator's choice (2026-12-03) is **gpt-oss-120b** (OpenAI, Apache 2.0,
+MXFP4), served by Ollama as `gpt-oss:120b`. If memory is tight, the fallback is Gemma 4 26B
+(a mixture-of-experts model); Mistral Small 4 (119B, mixture of experts, 4-bit) is a candidate
+for a later side-by-side comparison. No Chinese open-weight model is used: no Qwen, DeepSeek,
+GLM or Kimi, and no fine-tune built on one, so check a model card's base model before pulling
+it. Before switching to either alternative, check its native context against 21.3 and its
+weights against the budget below; neither was measured here.
 
 Weights and the key-value cache at a 131 072-token context, by arithmetic from each model's
 configuration (not measured):
@@ -1355,15 +1364,23 @@ configuration (not measured):
 |---|---|---|---|
 | gpt-oss-120b (MXFP4) | 65 GB | 131 072 | 4.5 GiB |
 | gpt-oss-20b (MXFP4) | 14 GB | 131 072 | 3 GiB |
-| Qwen3-30B-A3B | 19 GB at 4 bits | 32 768 (131 072 only with YaRN) | 12 GiB |
 | Llama-3.3-70B | 43 GB at 4 bits | 131 072 | 40 GiB |
 
 Whisper large-v3 in the worker needs about 3 GB of weights, 4.5 to 6 GB on the GPU while it
 decodes, and about 12 GB more of CPU-side features for a 4-hour file. gpt-oss-120b with Whisper
 and such a file comes to about 90 GB of the Spark's 128 GB, so both stay loaded and nothing
 needs unloading. Cap the model server's memory all the same (21.2). On a 64 GB Spark, use
-gpt-oss-20b. Qwen3 holds only 32 768 tokens natively, so it is not the model for a 4-hour
-meeting.
+gpt-oss-20b.
+
+**Sharing the Spark with other work.** The model holds its memory only while it is loaded.
+With `OLLAMA_KEEP_ALIVE=10m` Ollama unloads it ten minutes after the last summary, and the
+memory goes back to whatever else runs on the Spark (Whisper stays loaded in the worker as
+before). The budget while a summary runs is then about 70 GB for the model and its cache, up
+to 18 GB for Whisper with a long file, and the rest for everything else; leave that much free
+when you size other workloads, or they and the model will compete for it. The first summary
+after an idle spell waits while Ollama loads the 65 GB of weights again, which takes on the order
+of a minute from a local disk (not measured). `OLLAMA_MAX_LOADED_MODELS=1` keeps a second model
+from being loaded beside it.
 
 What Ollama detects as memory on the Spark's GPU, the real speed, and both models loaded
 under load were not checked. Your first run (21.10) shows them.
@@ -1390,6 +1407,7 @@ services:
     restart: unless-stopped
     environment:
       OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
       OLLAMA_KEEP_ALIVE: 10m
       OLLAMA_NO_CLOUD: "1"
     volumes:
@@ -1407,7 +1425,19 @@ EARMARK_LLM_BACKEND=ollama
 EARMARK_LLM_BASE_URL=http://ollama:11434
 EARMARK_LLM_MODEL=gpt-oss:120b
 EARMARK_LLM_CONTEXT_TOKENS=131072
+EARMARK_LLM_MAX_OUTPUT_TOKENS=16384
 ```
+
+This is the same isolation as a server bound to `127.0.0.1` on the host: the server listens
+only on earmark's own Docker network, which nothing outside the Spark can reach, and the worker
+can reach it, which a loopback-only server on the host cannot be (see route (b)).
+
+The context is 131 072 tokens, not 65 536: at 65 536, a transcript longer than about two and a
+half hours fails with `the transcript and instructions do not fit the model's context`, and for
+gpt-oss-120b the larger context costs only about 2 GiB more of cache. The output limit is
+16 384 because gpt-oss reasons before it answers, and Ollama counts those tokens against
+`num_predict`: at the default 8192, a long meeting with a summary in several sections can fail
+with `the summary was cut off`. The context must stay at least the output limit plus 1024.
 
 **Route (b).** A server installed on the host and reached as `host.docker.internal`. The
 override gives the worker the name:
@@ -1504,7 +1534,26 @@ adds an `llm server` line, and sends no prompt:
 - **llama-server:** the context per slot and the number of slots.
 - **vLLM:** its version and the model's `max_model_len`.
 
-It warns when a transcript at the cap may not fit that context. Then send one real 4-hour
+It warns when a transcript at the cap may not fit that context.
+
+**A quick check with a known transcript.** Take any transcript you already have from earmark
+(`GET /v1/jobs/<job_id>/transcript?format=text`), save it as `meeting.md`, and send it with
+short instructions, as in 21.7:
+
+```bash
+printf 'Summarise this meeting in five bullet points.\n' > notes-format.md
+jq -n --rawfile t meeting.md --rawfile i notes-format.md \
+  '{transcript: $t, instructions: $i}' > request.json
+curl -s -H "Authorization: Bearer $EARMARK_API_TOKEN" \
+  -H 'Content-Type: application/json' --data-binary @request.json \
+  http://127.0.0.1:8787/v1/summaries
+```
+
+Poll the job until it is `done` and read the summary. The first run after Ollama has been idle
+includes the model's load; `docker compose exec ollama ollama ps` shows the model loaded, its
+size and its context, and shows it gone again after `OLLAMA_KEEP_ALIVE`.
+
+Then send one real 4-hour
 transcript, fetch its summary, and send the same text twice in one request to see it refused
 with `the transcript and instructions do not fit the model's context`. Watch the server's
 memory while Whisper has a file.
