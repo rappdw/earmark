@@ -43,6 +43,11 @@ Both contracts were agreed with earshot first, and the operator gave the go.
 never create a database. And every source change rebuilt CUDA CTranslate2 from scratch, because
 its build came after `COPY src` in `Dockerfile.gpu`.
 
+**Added on 2026-12-04 (step 42).** On the Spark a summary after Ollama had unloaded
+gpt-oss-120b took about 80 s, nearly all of it the 65 GB load; with the model loaded, 2.5 s.
+earshot asks earmark to start that load early, when audio is sent for transcription and when a
+user opens a meeting that has no summary yet. Agreed with earshot on 2026-12-04.
+
 ## Status
 
 Update this table when a step passes verification. Each step is one commit titled
@@ -93,6 +98,7 @@ Update this table when a step passes verification. Each step is one commit title
 | 39 | Two-channel calls on /v1, and whoami | 38 | done |
 | 40 | A token for each person on /v1 | 39 | done |
 | 41 | Token commands never make a database; CTranslate2 build cached | 40 | todo |
+| 42 | Warm the summary model: POST /v1/summaries/warm | 40 | todo |
 
 Steps 01–05 are strictly sequential and end with a walking skeleton: the whole pipeline
 running end to end on fakes. After that, each step replaces one fake with a real
@@ -2335,6 +2341,83 @@ programs and guess which deployment was meant).
   GPU smoke test, are the operator's to confirm on the Spark; the step says so and does not
   claim them.
 - `make check` passes.
+
+## Step 42: Warm the summary model: POST /v1/summaries/warm
+
+**Goal.** A client can ask earmark to load the summary model before a summary is requested, so
+the summary does not wait for the load. Contract 1.4, additive.
+
+**Inputs (earshot, agreed 2026-12-04; operator go pending).**
+- Measured on the Spark: a summary after Ollama unloaded gpt-oss-120b (`OLLAMA_KEEP_ALIVE=10m`)
+  took about 80 s, nearly all the load; with the model loaded, 2.5 s.
+- earshot will call the route, fire and forget, at two points: when it submits audio for
+  transcription (Whisper on a long meeting outlasts the load, so the load is hidden), and when
+  a user opens a meeting that has a transcript but no summary. It never summarises on its own.
+  It ignores every error, rate-limits itself to one call per 2 minutes per device, and skips
+  the call when `whoami` reports a version below 1.4.
+- Not wanted: warming at meeting start, a hold time, a status route, a 429.
+- **The operator's decision this step needs:** the API process (`earmark serve`) contacts the
+  model server for the first time; until now only the worker did (`docs/deploy.md` 21.5).
+  It does so only for this route, with the same checks as the worker.
+
+**Build.**
+
+- **The route.** `POST /v1/summaries/warm`, under the same token rules as `POST
+  /v1/summaries`: the operator's token and person tokens; a missing, wrong or revoked token is
+  401. The request body is never read, whatever it is or its content type. It creates no job
+  and writes nothing to the database or the data directory.
+- **Off.** With `EARMARK_LLM_BACKEND=none`, 503 with the existing `summaries are not configured
+  on this server (EARMARK_LLM_BACKEND)`.
+- **The answer is immediate**, 202 `{"state": "<state>"}`, with `Cache-Control: no-store`:
+  - `loading`: earmark has asked the model server to load the model, or to keep it loaded; the
+    answer does not say whether it was already loaded (see "No crossing between people").
+  - `always_loaded`: the backend is `llama_cpp` or `vllm`, which keep their model loaded;
+    earmark contacts nothing.
+  - (`fake`, for tests: `loading`, and the fake records the call.)
+  A client must accept any other string (contract 1.4 says so).
+- **The load, for `ollama`.** In the background, after the answer, the API process sends one
+  `POST /api/generate` with only the model (the same `<model>:local` reference as the worker),
+  no prompt, and no `keep_alive` (so the server's own `OLLAMA_KEEP_ALIVE` applies). That
+  request loads the model and generates nothing. It goes through the same endpoint guard as
+  the worker: `EARMARK_LLM_BASE_URL` checked at connect, the private-address rule, the Ollama
+  version floor, no redirects, the `EARMARK_LLM_TIMEOUT_SECONDS` limit.
+  - At most one load request in flight per API process: a call while one is in flight answers
+    `loading` and starts nothing. No other rate limit, and never a 429.
+  - Its failure is logged (host and status only, never the server's text) and changes nothing
+    else: the next summary loads the model itself, as today.
+  - The background request never delays the answer, other requests, or shutdown beyond the
+    server's usual grace period.
+- **No crossing between people.** The answer and its timing must not reveal whether anyone
+  else recently summarised or warmed, so `loading` covers both "was loaded" and "is loading
+  now". The contract says plainly that the model is shared: a summary is faster when the model
+  is loaded, whoever loaded it, and this was already so in 1.1.
+- **Logs** carry the token's label, the state and, for the background request, its duration
+  and outcome. Never a request body.
+- **whoami** answers `api_version` `"1.4"`.
+- **The contract** (`contract/api-v1.md`, 1.4): a new section 18 for the route, Revisions
+  moves to section 19; section 1's note on authentication and `whoami` unchanged; the 503 row in
+  section 10 also names the warm route; an example in section 12; the hash pin, and the 1.1 to
+  1.3 examples still hold.
+- **Docs.** `docs/deploy.md` 21: what the route does, that the API container now reaches the
+  model server (route (a): both are already on compose's default network; route (b): the
+  override must give the `api` service the same `extra_hosts` as the worker),
+  and the check: `ollama ps` empty, one warm call, `ollama ps` shows the model.
+  `docs/ARCHITECTURE.md`: the API's new outbound call. `CLAUDE.md`: the service summary.
+
+**Acceptance.**
+
+- Against the fakes and a stub Ollama on a unix socket: 202 `loading` for the operator's and
+  a person's token; 401 for a missing, wrong and revoked token; 503 when off; `always_loaded`
+  for `llama_cpp` and `vllm` with nothing contacted; any body, of any type and size up to the
+  server's limits, ignored and unread; no job, no row and no file created.
+- The stub sees exactly one `/api/generate` with only the `:local` model and no prompt or
+  `keep_alive`, after the answer was sent; two calls during one load give one request; a
+  stub failure or timeout is logged without its text and the next summary still works.
+- The private-address guard refuses a public resolution for the warm request as for a summary.
+- The marked-values test shows no token or body in any log.
+- `whoami` answers 1.4; the contract text, pin and examples are updated together.
+- `make check` passes. That the warm request loads gpt-oss-120b on the Spark is the operator's
+  check, stated and not claimed.
 
 ## Backlog
 
