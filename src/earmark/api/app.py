@@ -22,6 +22,7 @@ from earmark.jobs import JobStore, open_job_store
 from earmark.models import JSON_FIELDS, REQUEST_ERROR_TYPES
 from earmark.staging import Staging
 from earmark.submission import Intake
+from earmark.summarize.base import Warmer
 from earmark.summarize.options import SERVER_BACKENDS, LlmOptions
 from earmark.tokens import TokenStore
 from earmark.v1_jobs import SummaryLimits
@@ -91,13 +92,23 @@ ALL_RECIPIENTS_WARNING: Final = (
 
 
 def create_app(
-    settings: Settings, *, store: JobStore | None = None, max_upload_bytes: int | None = None
+    settings: Settings,
+    *,
+    store: JobStore | None = None,
+    max_upload_bytes: int | None = None,
+    warmer: Warmer | None = None,
 ) -> FastAPI:
     token = require_api_token(settings)
     if settings.llm_backend in SERVER_BACKENDS:
         # The worker's own check: a missing or cloud-model setting stops the API too, so jobs
         # never queue for a worker that cannot run them. It contacts no server.
         LlmOptions.from_settings(settings)
+    if settings.llm_backend == "none":
+        warmer = None
+    elif warmer is None:
+        from earmark.summarize.warm import build_warmer
+
+        warmer = build_warmer(settings)  # contacts nothing
     store = store if store is not None else open_job_store(settings)
     policy = settings.recipient_policy()
     staging = Staging(settings.data_dir)
@@ -130,6 +141,7 @@ def create_app(
             artifacts=ArtifactStore(settings.data_dir),
             max_upload_bytes=limit,
             summaries=summaries,
+            warmer=warmer,
         )
     )
     app.add_exception_handler(RequestValidationError, _on_validation_error)

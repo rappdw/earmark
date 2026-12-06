@@ -30,6 +30,7 @@ from earmark.models import (
 from earmark.recipients import RecipientRefused
 from earmark.resolve.apple import UnsupportedUrlError
 from earmark.submission import Intake
+from earmark.summarize.base import Warmer
 from earmark.transcripts import JOB_NOT_FOUND, TranscriptUnavailable, read_transcript_file
 from earmark.v1_jobs import SummaryLimits
 
@@ -73,6 +74,7 @@ def build_router(
     artifacts: ArtifactStore,
     max_upload_bytes: int,
     summaries: SummaryLimits | None = None,
+    warmer: Warmer | None = None,
 ) -> APIRouter:
     router = APIRouter()
     store = intake.store
@@ -193,6 +195,11 @@ def build_router(
         return Health(status="ok")
 
     add_v1_routes(
-        router, intake, artifacts=artifacts, max_upload_bytes=max_upload_bytes, summaries=summaries
+        router,
+        intake,
+        artifacts=artifacts,
+        max_upload_bytes=max_upload_bytes,
+        summaries=summaries,
+        warmer=warmer,
     )
     return router

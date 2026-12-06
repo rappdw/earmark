@@ -12,11 +12,12 @@ from typing import Annotated, Any, Final
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from earmark.api.auth import UNAUTHORIZED_DETAIL, WWW_AUTHENTICATE, token_principal
-from earmark.api.schemas import V1Accepted, V1JobView, V1Whoami, v1_job_view
+from earmark.api.schemas import V1Accepted, V1JobView, V1Warm, V1Whoami, v1_job_view
 from earmark.api.upload import UploadRejected, log_rejection, receive_files, receive_upload
 from earmark.artifacts import ArtifactStore
 from earmark.fetch import limit_text, media_type
@@ -33,6 +34,7 @@ from earmark.models import (
 )
 from earmark.staging import StagedUpload, Staging
 from earmark.submission import Intake
+from earmark.summarize.base import Warmer
 from earmark.transcripts import JOB_NOT_FOUND, JSON_MEDIA_TYPE, TranscriptUnavailable
 from earmark.v1_jobs import (
     CALL_ONLY_MULTIPART,
@@ -54,7 +56,7 @@ from earmark.v1_jobs import (
 
 logger = logging.getLogger(__name__)
 
-API_V1_VERSION: Final = "1.3"
+API_V1_VERSION: Final = "1.4"
 _UNAVAILABLE_STATUS: Final = {"not_ready": 409, "gone": 410, "unreadable": 500}
 _NO_STORE: Final = {"Cache-Control": "no-store"}
 
@@ -90,11 +92,17 @@ def build_v1_router(
     artifacts: ArtifactStore,
     max_upload_bytes: int,
     summaries: SummaryLimits | None = None,
+    warmer: Warmer | None = None,
 ) -> APIRouter:
     """A standalone router holding the /v1 routes (full paths, ``/v1/...``)."""
     router = APIRouter()
     add_v1_routes(
-        router, intake, artifacts=artifacts, max_upload_bytes=max_upload_bytes, summaries=summaries
+        router,
+        intake,
+        artifacts=artifacts,
+        max_upload_bytes=max_upload_bytes,
+        summaries=summaries,
+        warmer=warmer,
     )
     return router
 
@@ -106,6 +114,7 @@ def add_v1_routes(
     artifacts: ArtifactStore,
     max_upload_bytes: int,
     summaries: SummaryLimits | None = None,
+    warmer: Warmer | None = None,
 ) -> None:
     """Register the /v1 routes on ``router`` itself. FastAPI's ``include_router`` keeps a
     nested router as one lazy entry, which hides the routes from ``router.routes``."""
@@ -265,6 +274,23 @@ def add_v1_routes(
             body.model_dump(mode="json"),
             status_code=202,
             headers={"Location": f"/v1/jobs/{job.id}"},
+        )
+
+    @router.post("/v1/summaries/warm", status_code=202)
+    async def warm_summaries(request: Request) -> Response:
+        # The body is never read, at any status. The answer is a constant of the warmer: it
+        # does not depend on whether a load is under way or on how the last one went.
+        if warmer is None:
+            raise HTTPException(status_code=503, detail=SUMMARIES_OFF)
+        label = _principal(request).label
+        state = warmer.state
+        logger.info("summary model warm-up for %s: %s", label, state)
+        background = BackgroundTask(warmer.start, label) if state == "loading" else None
+        return JSONResponse(
+            V1Warm(state=state).model_dump(mode="json"),
+            status_code=202,
+            headers=_NO_STORE,
+            background=background,
         )
 
     @router.get("/v1/jobs/{job_id}/summary")

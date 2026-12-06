@@ -1757,7 +1757,7 @@ def test_deploy_doc_person_tokens() -> None:
         "earmark_data",
     ):
         assert needle in text, needle
-    assert '"api_version":"1.3"' in _flat(section(deploy, "### 20.8 Checking the token"))
+    assert '"api_version":"1.4"' in _flat(section(deploy, "### 20.8 Checking the token"))
 
 
 def test_deploy_doc_gpu_build_cache() -> None:
@@ -1818,10 +1818,43 @@ def test_deploy_doc_summaries_section() -> None:
         ":local",
         "doctor --online",
         "router mode",
+        "/v1/summaries/warm",
+        "ollama ps",
+        "extra_hosts",
+        "always_loaded",
     ):
         assert needle in text, needle
-    for number in range(1, 11):
+    for number in range(1, 12):
         assert f"### 21.{number} " in text, number
+
+
+def test_deploy_doc_warm_section() -> None:
+    text = _flat(section(read_doc("docs/deploy.md"), "### 21.11 "))
+    for needle in (
+        "POST /v1/summaries/warm",
+        "/api/generate",
+        "num_ctx",
+        "OLLAMA_KEEP_ALIVE",
+        "`api`",
+        "extra_hosts",
+        "ollama ps",
+        "summary model warm-up",
+        "always_loaded",
+    ):
+        assert needle in text, needle
+
+
+def test_claude_md_states_warm() -> None:
+    flat = _flat(read_doc("CLAUDE.md"))
+    assert "/v1/summaries/warm" in flat
+    assert "step 42" in flat
+
+
+def test_architecture_states_warm() -> None:
+    flat = _flat(read_doc("docs/ARCHITECTURE.md"))
+    assert "POST /v1/summaries/warm" in flat
+    assert "warm.py (" in flat
+    assert "/api/generate" in flat
 
 
 def test_claude_md_states_summaries_are_local_only() -> None:

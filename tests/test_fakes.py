@@ -15,6 +15,7 @@ from earmark.fakes import (
     FakeNotifier,
     FakeResolver,
     FakeTranscriber,
+    FakeWarmer,
     FakeYoutubeSource,
     FetchCall,
     ResolveCall,
@@ -407,3 +408,12 @@ def test_fake_summarizer_scripts_and_fails() -> None:
 def test_fake_backends_carry_a_summarizer(tmp_path: Path) -> None:
     fb = make_fake_backends(tmp_path)
     assert fb.backends().summarizer is fb.summarizer
+
+
+def test_fake_warmer_records_labels() -> None:
+    warmer = FakeWarmer()
+    assert warmer.state == "loading"
+    assert warmer.starts == []
+    warmer.start("operator")
+    warmer.start("alex")
+    assert warmer.starts == ["operator", "alex"]

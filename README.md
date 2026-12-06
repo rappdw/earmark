@@ -74,6 +74,8 @@ Since step 39 it also takes `POST /v1/calls`: the two channels of a call recordi
 operator's microphone, and `far`, the call), transcribed one after the other, with a silent
 channel skipped and the near copies of the remote speech dropped from the merged transcript,
 and `GET /v1/whoami`, which checks a token without creating anything.
+Since step 42, `POST /v1/summaries/warm` asks the model server to load the model ahead of a
+summary.
 Since step 40 the operator can give each person a token of their own (`earmark token add`):
 it works on `/v1` only, and each person's jobs, dedupe and transcripts are theirs alone.
 The contract is [contract/api-v1.md](contract/api-v1.md); [docs/deploy.md](docs/deploy.md)
@@ -206,7 +208,7 @@ Run them as `uv run earmark <command>`.
 
 **Client mode.** With `EARMARK_API_URL` set in your shell, `jobs`, `submit` and `transcript` call the running API with `EARMARK_API_TOKEN` instead of reading `EARMARK_DATA_DIR`: from the API's host (`http://127.0.0.1:8787`) or from another machine (its HTTPS name). See [docs/deploy.md](docs/deploy.md) section 19.
 
-The HTTP API is `POST /transcriptions`, `GET /jobs/{id}`, `GET /jobs/{id}/transcript`, `GET /jobs`, `GET|HEAD /healthz`, and the `/v1` routes `POST /v1/transcriptions`, `GET /v1/jobs/{id}`, `GET /v1/jobs/{id}/transcript`, `POST /v1/summaries`, `GET /v1/jobs/{id}/summary`, `DELETE /v1/jobs/{id}`, `POST /v1/calls` and `GET /v1/whoami`.
+The HTTP API is `POST /transcriptions`, `GET /jobs/{id}`, `GET /jobs/{id}/transcript`, `GET /jobs`, `GET|HEAD /healthz`, and the `/v1` routes `POST /v1/transcriptions`, `GET /v1/jobs/{id}`, `GET /v1/jobs/{id}/transcript`, `POST /v1/summaries`, `POST /v1/summaries/warm`, `GET /v1/jobs/{id}/summary`, `DELETE /v1/jobs/{id}`, `POST /v1/calls` and `GET /v1/whoami`.
 Everything except `/healthz` needs `Authorization: Bearer $EARMARK_API_TOKEN`. See "HTTP API" in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Configuration

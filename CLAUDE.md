@@ -22,7 +22,9 @@ transcript note and the instructions to the destination as two Markdown attachme
 in to SMTP with a password, or with OAuth XOAUTH2 from a mail file, step 38), and
 sends an ntfy push. A `/v1` summary request (step 37) sends a transcript and instructions to a
 local model server on the Spark and keeps the result for its client; no cloud model, no mail,
-no push. On the Spark the worker runs the GPU image (`Dockerfile.gpu`, step 26),
+no push. A `/v1` warm request (step 42, `POST /v1/summaries/warm`) has the API process ask the
+local model server to load the summary model, after answering; that is the API's only outbound
+call. On the Spark the worker runs the GPU image (`Dockerfile.gpu`, step 26),
 which builds CTranslate2 with CUDA. A `/v1` upload is transcribed and kept for its client,
 with no mail and no push. A `/v1` call (step 39) is the two channels of a call recording,
 transcribed one after the other, with a silent channel skipped and the near copies of remote
@@ -127,7 +129,7 @@ The whole repo's layout is "Repo layout" in `docs/ARCHITECTURE.md`.
   written acceptance of a risk, warned about at startup and by doctor. earmark never
   defaults the recipient or the sender. A `/v1` job has no `to`, sends nothing, and has the
   bearer token as its only gate.
-- **`/v1` is a contract** (step 36): `contract/api-v1.md`, pinned by hash, at 1.3 with
+- **`/v1` is a contract** (step 36): `contract/api-v1.md`, pinned by hash, at 1.4 with
   per-person tokens (step 40); additive changes only; a breaking change is `/v2`; the
   unversioned routes stay as they are.
 - **Mail follows the contract exactly** (step 25): `contract: 2` since step 32 (contract 1
@@ -172,8 +174,9 @@ The whole repo's layout is "Repo layout" in `docs/ARCHITECTURE.md`.
   startup. No silent truncation: a summary is
   stored only when the server provably read the whole input and the model stopped on its
   own. Ollama is called only through `/api/chat` with `truncate: false` and `shift: false`,
-  version 0.40.17 or later. The model server's error text is never copied into a job, a log
-  or a response.
+  version 0.40.17 or later. The API's warm-up (step 42) goes through the same checks, with one
+  empty-prompt `/api/generate` that only loads the model. The model server's error text is never
+  copied into a job, a log or a response.
 - **Removed code stays removed.** What step 22 deleted is recoverable from the
   `v0.1.0-full-pipeline` tag. Bring nothing back without a plan step. Summaries under `/v1`
   (step 37) are not the old analysis stage: the analyzer, the vault, entities and search stay

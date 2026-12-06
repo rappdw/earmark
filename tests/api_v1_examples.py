@@ -42,6 +42,7 @@ EXAMPLE_NAMES = (
     "whoami",
     "whoami-person",
     "forbidden",
+    "summary-warm",
 )
 START = datetime(2026, 11, 28, 9, 0, tzinfo=UTC)
 JOB_ID = "3f9c2a7e5b1d4c8e9a6f0b2d4e6a8c01"
@@ -151,6 +152,9 @@ def _call_examples(v1: CallEnv, monkeypatch: pytest.MonkeyPatch, out: dict[str, 
     person = {"Authorization": f"Bearer {token}"}
     out["whoami-person"] = v1.client.get("/v1/whoami", headers=person).text
     out["forbidden"] = v1.client.get("/jobs", headers=person).text
+    warm = v1.client.post("/v1/summaries/warm")
+    assert warm.status_code == 202
+    out["summary-warm"] = warm.text
 
 
 # The seven bodies of contract/api-v1.md as step 36 shipped it (version 1.0), frozen: JSON
@@ -340,4 +344,12 @@ STEP39_EXAMPLES: Final[dict[str, Any]] = {
         "[00:00:08] far: Great, see you then.\n"
     ),
     "whoami": {"label": "operator", "api_version": "1.2"},
+}
+
+
+# The two bodies that step 40 (version 1.3) added, frozen as it shipped them. The test of
+# version 1.4 checks that each still holds, apart from `api_version`.
+STEP40_EXAMPLES: Final[dict[str, Any]] = {
+    "whoami-person": {"label": "alex", "api_version": "1.3"},
+    "forbidden": {"detail": "this token may use only the /v1 API"},
 }

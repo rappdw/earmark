@@ -6,7 +6,7 @@ the transcript, the instructions, the model's output or a model server's error t
 """
 
 import re
-from typing import Final
+from typing import Final, Literal, Protocol
 
 from earmark.errors import PermanentError
 from earmark.models import SummaryResult
@@ -79,3 +79,17 @@ def parse_ollama_version(text: str) -> tuple[int, int, int] | None:
         return None
     major, minor, patch = match.groups()
     return int(major), int(minor), int(patch)
+
+
+WarmState = Literal["loading", "always_loaded"]
+
+
+class Warmer(Protocol):
+    """Asks the model server to load the summary model. Built once per API process."""
+
+    @property
+    def state(self) -> WarmState: ...  # constant for the warmer's lifetime
+
+    def start(self, label: str, /) -> None:
+        """Start a background load unless one is in flight or none is needed. Never raises,
+        never blocks on I/O: the route calls it after the answer has been sent."""

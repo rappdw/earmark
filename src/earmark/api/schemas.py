@@ -19,6 +19,7 @@ from earmark.models import (
     v1_kind,
 )
 from earmark.sources import display_url
+from earmark.summarize.base import WarmState
 
 VIEW_INSTRUCTIONS_CHARS: Final = 200
 
@@ -135,6 +136,10 @@ def v1_job_view(job: Job) -> V1JobView:
 class V1Whoami(ApiModel):
     label: str
     api_version: str
+
+
+class V1Warm(ApiModel):
+    state: WarmState
 
 
 class JobList(ApiModel):

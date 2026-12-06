@@ -4,7 +4,8 @@ This file is the contract of earmark's `/v1` API, which programs on the operator
 use to have audio transcribed without any mail or push: upload audio, fetch the transcript
 by job id, delete it. Version 1.1 (step 37, 2026-11-28) added summaries on the operator's
 local model, additively. Version 1.2 (step 39, 2026-11-30) added two-channel calls and `whoami`,
-additively. Version 1.3 (step 40, 2026-11-30) added a token for each person, additively. It was written in step 36 (2026-11-28) for earshot, the operator's
+additively. Version 1.3 (step 40, 2026-11-30) added a token for each person, additively. Version 1.4
+(step 42, 2026-12-06) added warming the summary model, additively. It was written in step 36 (2026-11-28) for earshot, the operator's
 meeting transcriber, which lives outside this repo. The text between the two markers below is
 the contract; a test pins it by hash. `/v1` changes only additively (new optional fields, new
 routes, new values of an informational field). A breaking change is `/v2`, with its own file.
@@ -256,7 +257,7 @@ Every error is `{"detail": "<message>"}`. Text in angle brackets varies.
 | 500 | `the summary of this job is unreadable; send the transcript again` | A stored summary that does not parse |
 | 500 | `could not delete the transcript files; try again` | DELETE could not remove a file |
 | 500 | `could not delete the summary files; try again` | DELETE could not remove a file of a summary job |
-| 503 | `summaries are not configured on this server (EARMARK_LLM_BACKEND)` | `POST /v1/summaries` with no model server |
+| 503 | `summaries are not configured on this server (EARMARK_LLM_BACKEND)` | `POST /v1/summaries` or `POST /v1/summaries/warm` with no model server |
 | 503 | `the job store is unavailable; try again shortly` | With `Retry-After: 5` |
 
 ## 11. The language codes
@@ -508,7 +509,7 @@ The call examples are of two 1-second 16 kHz mono WAV files, `near` peaking at -
 <!-- api-v1-example:whoami -->
 
 ```json
-{ "label": "operator", "api_version": "1.3" }
+{ "label": "operator", "api_version": "1.4" }
 ```
 
 `GET /v1/whoami` with a person's token labelled `alex`:
@@ -516,7 +517,7 @@ The call examples are of two 1-second 16 kHz mono WAV files, `near` peaking at -
 <!-- api-v1-example:whoami-person -->
 
 ```json
-{ "label": "alex", "api_version": "1.3" }
+{ "label": "alex", "api_version": "1.4" }
 ```
 
 `GET /jobs` with a person's token, 403:
@@ -525,6 +526,14 @@ The call examples are of two 1-second 16 kHz mono WAV files, `near` peaking at -
 
 ```json
 { "detail": "this token may use only the /v1 API" }
+```
+
+`POST /v1/summaries/warm` when the model server is Ollama, 202:
+
+<!-- api-v1-example:summary-warm -->
+
+```json
+{ "state": "loading" }
 ```
 
 ## 13. POST /v1/calls
@@ -633,7 +642,7 @@ call it to check its token.
 - `label` names the holder of the token: `operator` for the server's token, otherwise the
   label the operator gave the person's token (1 to 32 characters of `a-z`, `0-9` and `-`). A
   client must not assume either.
-- `api_version` is this contract's version as a string, `"1.3"`. A client may compare it to
+- `api_version` is this contract's version as a string, `"1.4"`. A client may compare it to
   decide whether a route exists.
 
 ## 17. Tokens for each person
@@ -656,7 +665,36 @@ call it to check its token.
   answers 403 `this token may use only the /v1 API`.
 - **`whoami`** answers the token's own label (section 16).
 
-## 18. Revisions
+## 18. POST /v1/summaries/warm
+
+Asks the server to have the summary model loaded, so that a summary sent soon after does not
+wait while the model server loads it. It is a hint: a summary works without it.
+
+- **Tokens.** As for `POST /v1/summaries`: the server's token or a person's (section 17). A
+  missing, wrong or revoked token is 401.
+- **The body is not read**, whatever it is and whatever its content type. Send none.
+- **Off.** When the operator has not configured a model server (`EARMARK_LLM_BACKEND`), the
+  answer is 503 `summaries are not configured on this server (EARMARK_LLM_BACKEND)`.
+- **The answer** comes at once: 202 `{"state": "<state>"}` with `Cache-Control: no-store`.
+  - `loading`: the server has asked the model server to load the model, or to keep it loaded.
+    It does not say whether the model was already loaded.
+  - `always_loaded`: the operator's model server keeps its model loaded; nothing was asked
+    of it.
+
+  A client must accept any other string as `state`.
+- **Best effort.** The model server is asked after the answer is sent. If that fails, nothing
+  tells the client: the next summary loads the model itself, as it would without this call. A
+  call while a load is under way starts no second one. There is no rate limit and no 429.
+- **Nothing is created.** It makes no job and stores nothing, and it sends no transcript or
+  instructions anywhere.
+- **The model is shared.** One model serves every token holder, so a summary is faster while
+  the model is loaded, whoever loaded it, by a summary or by this route; that was already so
+  in 1.1. The answer and its timing are the same whether the model was loaded or not, so they
+  say nothing of what anyone else did.
+- **Since 1.4.** A client can read `api_version` from `GET /v1/whoami` (section 16) and skip
+  this route on an older server.
+
+## 19. Revisions
 
 - **1.0** (step 36, 2026-11-28): transcriptions.
 - **1.1** (step 37, 2026-11-28): `kind`, the summary routes, the caps and section 8.
@@ -667,5 +705,7 @@ call it to check its token.
 - **1.3** (step 40, 2026-11-30): a token for each person: ownership and the 404 for another
   holder's job, per-person dedupe and transcripts, rotation and revocation, the 403 outside
   `/v1`, `whoami`'s label. Additive.
+- **1.4** (step 42, 2026-12-06): `POST /v1/summaries/warm` and its states `loading` and
+  `always_loaded`. Additive.
 
 <!-- api-v1:end -->

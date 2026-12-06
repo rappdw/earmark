@@ -179,6 +179,7 @@ V1_ROUTES = [
     ("GET", f"/v1/jobs/{'a' * 32}"),
     ("GET", f"/v1/jobs/{'a' * 32}/transcript"),
     ("DELETE", f"/v1/jobs/{'a' * 32}"),
+    ("POST", "/v1/summaries/warm"),
 ]
 
 

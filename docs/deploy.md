@@ -1244,7 +1244,7 @@ job and the worker warns at startup. The exact rules are in
 
 ### 20.8 Checking the token
 
-`GET /v1/whoami` answers `{"label":"operator","api_version":"1.3"}` for a good token (a
+`GET /v1/whoami` answers `{"label":"operator","api_version":"1.4"}` for a good token (a
 person's token answers its own label, section 20.9) and 401 for a wrong one. It creates nothing and touches no job, so a client can call it to check its
 token and to see which version of the API it is talking to:
 
@@ -1417,7 +1417,8 @@ to 18 GB for Whisper with a long file, and the rest for everything else; leave t
 when you size other workloads, or they and the model will compete for it. The first summary
 after an idle spell waits while Ollama loads the 65 GB of weights again, which takes on the order
 of a minute from a local disk (not measured). `OLLAMA_MAX_LOADED_MODELS=1` keeps a second model
-from being loaded beside it.
+from being loaded beside it. A client can hide that wait by calling `POST /v1/summaries/warm`
+first (21.11).
 
 What Ollama detects as memory on the Spark's GPU, the real speed, and both models loaded
 under load were not checked. Your first run (21.10) shows them.
@@ -1493,8 +1494,8 @@ cannot be reached this way.
 Neither route was run in this repository's sandbox. Whether Ollama's image uses the Spark's
 GPU is for your first run to show. The API container reads the same `.env`, so it sees
 `EARMARK_LLM_BACKEND` and the transcript cap. It checks the summary settings when it starts
-and stops, as the worker does, when one is missing or wrong; it never contacts the model
-server.
+and stops, as the worker does, when one is missing or wrong; it contacts the model server only to
+warm the model (21.11), with the same checks as the worker.
 
 ### 21.6 The settings
 
@@ -1594,3 +1595,47 @@ Then send one real 4-hour
 transcript, fetch its summary, and send the same text twice in one request to see it refused
 with `the transcript and instructions do not fit the model's context`. Watch the server's
 memory while Whisper has a file.
+
+### 21.11 Warming the model
+
+`POST /v1/summaries/warm` asks earmark to have the summary model loaded before a summary is
+sent. With gpt-oss-120b, earshot measured about 80 seconds for a summary after Ollama had
+unloaded the model, nearly all of it the load, and 2.5 seconds with the model loaded. earshot
+calls the route when it submits audio for transcription and when a meeting ends, and ignores
+every answer.
+
+- **The answer** comes at once, whatever the model server is doing: 202 `{"state": "loading"}`
+  with Ollama, or `{"state": "always_loaded"}` with llama-server or vLLM, which keep their one
+  model loaded and are not contacted. With no model server (`EARMARK_LLM_BACKEND=none`) it is
+  503. It needs a token like every `/v1` route, creates no job and reads no body.
+- **With Ollama**, after the answer the API process sends one `POST /api/generate` with the
+  model (`<model>:local`) and `options.num_ctx` set to `EARMARK_LLM_CONTEXT_TOKENS`. There is
+  no prompt, so nothing is generated, and no `keep_alive`, so `OLLAMA_KEEP_ALIVE` applies and
+  each call restarts its countdown. It sends `num_ctx` because Ollama reloads a loaded model
+  whose context differs from the next request's: without it, the load would be at Ollama's
+  own default and the first summary would load the model a second time. Before that it checks
+  Ollama's version (0.40.17 or later) as the worker does. At most one such request runs at a
+  time, and a failure is only logged.
+- **Reaching the server.** The API container makes this request, through the same checks as the
+  worker's (the base URL, the private-address guard, the timeouts). Route (a) of 21.5 needs
+  nothing more: both containers are on compose's network. Route (b) needs `extra_hosts` on the
+  `api` service too, as shown there. A native install's `earmark serve` must reach the server
+  and share the worker's `EARMARK_LLM_*` settings, or it loads a different context.
+- **Memory.** Anyone with a token can keep the model loaded by calling the route for as long as
+  they keep calling, as they could by sending summaries. With `OLLAMA_KEEP_ALIVE=10m` the
+  memory returns ten minutes after the last call.
+- **The log.** `docker compose logs api | grep 'summary model warm-up'` shows each call (by
+  the token's label), the start of the load, and its result. A failure reads like the
+  worker's: the model server's host and an HTTP status, never its own text.
+
+**Checking it** on the Spark (not run in this repository's sandbox):
+
+```bash
+docker compose exec ollama ollama ps          # empty: wait for OLLAMA_KEEP_ALIVE, or ollama stop gpt-oss:120b
+curl -s -X POST -H "Authorization: Bearer $EARMARK_API_TOKEN" \
+  http://127.0.0.1:8787/v1/summaries/warm     # {"state":"loading"} at once
+docker compose logs api | grep 'summary model warm-up'
+docker compose exec ollama ollama ps          # after about a minute: gpt-oss:120b, CONTEXT 131072
+```
+
+Then a summary (21.10) should start generating without the load.

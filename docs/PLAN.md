@@ -98,7 +98,7 @@ Update this table when a step passes verification. Each step is one commit title
 | 39 | Two-channel calls on /v1, and whoami | 38 | done |
 | 40 | A token for each person on /v1 | 39 | done |
 | 41 | Token commands never make a database; CTranslate2 build cached | 40 | done |
-| 42 | Warm the summary model: POST /v1/summaries/warm | 40 | todo |
+| 42 | Warm the summary model: POST /v1/summaries/warm | 40 | done |
 
 Steps 01–05 are strictly sequential and end with a walking skeleton: the whole pipeline
 running end to end on fakes. After that, each step replaces one fake with a real
@@ -2347,7 +2347,7 @@ programs and guess which deployment was meant).
 **Goal.** A client can ask earmark to load the summary model before a summary is requested, so
 the summary does not wait for the load. Contract 1.4, additive.
 
-**Inputs (earshot, agreed 2026-12-04; operator go pending).**
+**Inputs (earshot, agreed 2026-12-04; operator go given 2026-12-06).**
 - Measured on the Spark: a summary after Ollama unloaded gpt-oss-120b (`OLLAMA_KEEP_ALIVE=10m`)
   took about 80 s, nearly all the load; with the model loaded, 2.5 s.
 - earshot will call the route, fire and forget, at two points: when it submits audio for
@@ -2356,7 +2356,7 @@ the summary does not wait for the load. Contract 1.4, additive.
   It ignores every error, rate-limits itself to one call per 2 minutes per device, and skips
   the call when `whoami` reports a version below 1.4.
 - Not wanted: warming at meeting start, a hold time, a status route, a 429.
-- **The operator's decision this step needs:** the API process (`earmark serve`) contacts the
+- **The operator's decision (go given 2026-12-06):** the API process (`earmark serve`) contacts the
   model server for the first time; until now only the worker did (`docs/deploy.md` 21.5).
   It does so only for this route, with the same checks as the worker.
 

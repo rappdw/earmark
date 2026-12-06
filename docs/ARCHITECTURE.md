@@ -289,7 +289,9 @@ Worker ── Pipeline.run(job)
 ```
 
 The API handler makes no outbound network request. It validates, streams an upload to disk,
-and enqueues, so the Shortcut gets its 202 as soon as the body has arrived.
+and enqueues, so the Shortcut gets its 202 as soon as the body has arrived. One exception,
+step 42: after answering `POST /v1/summaries/warm`, the API process may send one load request
+to the local model server (see "Summarizing").
 
 `to`, `instructions` and `title` are stored with the job (step 24), and so is the offset of
 the request's `timestamp` (step 25). `to` and `instructions` are part of the dedupe key.
@@ -404,13 +406,15 @@ src/earmark/
                        metadata, light; step 19), levels.py (PyAvLevelMeter, the real
                        LevelMeter: a call channel's peak through PyAV, imported only
                        inside peak; pyav_available; step 39)
-  summarize/           base.py (messages, check_result; light, the runner imports it),
+  summarize/           base.py (messages, check_result, WarmState, Warmer; light, the runner
+                       imports it),
                        options.py (LlmOptions, ollama_model_ref; light, the API checks the
                        settings with it at startup), http.py (LocalNetworkBackend,
                        LocalEndpoint: the local-only client), openai_compat.py (llama_cpp
                        and vllm), ollama.py (native /api/chat), build.py (build_summarizer;
                        imported only by the factory's builder, so the runner and factory
-                       load no httpx2); step 37
+                       load no httpx2), warm.py (AlwaysLoadedWarmer, OllamaWarmer,
+                       build_warmer: the API's load request; step 42); step 37
   notify/              ntfy.py (split_topic_url, clean_field, compose, NtfyClient,
                        NtfyNotifier: the `ntfy` Notifier; step 15)
   doctor/              report.py (CheckResult, render, exit code), checks.py (offline checks),
@@ -1201,6 +1205,21 @@ by its section 10, which wins where the two differ.
     was cut off…`. A read timeout of the generating call (`LLM_TIMEOUT_SECONDS`) is
     permanent; a read timeout of a counting or version call, unreachable, 408, 429 and 5xx
     are transient.
+- **Warming (step 42).** `POST /v1/summaries/warm` (`contract/api-v1.md` section 18) asks for
+  the model to be loaded ahead of a summary. It answers at once, whatever the model server is
+  doing: 202 `{state}` with `Cache-Control: no-store`, 503 when `LLM_BACKEND` is `none`, and
+  `loading` for `ollama` and `fake`, `always_loaded` for `llama_cpp` and `vllm`, which are not
+  contacted. The body is never read and nothing is created. For `ollama`, after the answer
+  has been sent, a `BackgroundTask` calls `OllamaWarmer.start`, which only starts one daemon
+  thread (at most one load runs per API process; a second call logs that one is in flight).
+  The thread goes through `LocalEndpoint`, so the private-address guard, the timeouts and the
+  messages are the worker's: `GET /api/version` (0.40.17 or later), then `POST /api/generate`
+  with `{"model": "<model>:local", "options": {"num_ctx": LLM_CONTEXT_TOKENS}}`, no prompt and
+  no `keep_alive`. `num_ctx` is sent because Ollama reloads a loaded model whenever a
+  request's runner options differ, and the worker's chat always sends `num_ctx`; a load at
+  Ollama's automatic context would be followed by a second load for the first summary. A
+  failure is logged in earmark's own words (host and status) and changes nothing else; the
+  load is not retried.
 - **Server text is never copied** into a job, a log or a response: a server may echo its
   input. Status codes and the known context-error shapes (integers only) map to earmark's
   own messages.
@@ -1783,7 +1802,8 @@ middleware sets the label in `scope["state"]` (`TOKEN_LABEL_STATE`, read by `who
 | `POST /v1/summaries` | Step 37. JSON `{transcript, instructions}` only; 202 `{job_id, status}` with `Location`. 401; 413 a body over 12 × the caps; 415 not JSON; 422 any other field, a missing or blank field, instructions over 20 000 characters, a transcript over `EARMARK_LLM_MAX_TRANSCRIPT_CHARS`; 503 when `EARMARK_LLM_BACKEND` is `none`. |
 | `GET /v1/jobs/{id}/summary` | Step 37. `{job_id, model, text, warnings}`. 404; 409 not yet, failed, or a transcription or call job; 410 purged or gone; 500 unreadable. The transcript route answers 409 for a summary job. |
 | `POST /v1/calls` | Step 39, `contract/api-v1.md` §13 to §15. `multipart/form-data` only: the files `near` and `far`, each exactly once and each at most `EARMARK_MAX_UPLOAD_MB`, plus the optional text fields `initial_prompt`, `language` and `harmonize` (`true`/`false`, default `true`). 202 `{job_id, status}` with `Location`. 401, 413, 415 (not multipart, or a file that is not audio), 422 (any other field, a missing or repeated file, an empty file, a bad value). The transcript route serves a call's merged transcript with `channel`, `channels` and `harmonize`. |
-| `GET /v1/whoami` | Step 39. `{label, api_version}`: the token's label (`operator` for `EARMARK_API_TOKEN`, a person's label since step 40) and `"1.3"` (step 40). Creates nothing and touches no job. 401 for a bad or revoked token. |
+| `GET /v1/whoami` | Step 39. `{label, api_version}`: the token's label (`operator` for `EARMARK_API_TOKEN`, a person's label since step 40) and `"1.4"` (step 42). Creates nothing and touches no job. 401 for a bad or revoked token. |
+| `POST /v1/summaries/warm` | Step 42, `contract/api-v1.md` section 18. The body is never read. 202 `{state}` (`loading` or `always_loaded`) with `Cache-Control: no-store`; 401; 503 when `EARMARK_LLM_BACKEND` is `none`. Creates no job, row or file; the load request to the model server follows the answer. |
 | `GET`, `HEAD /healthz` | Liveness, no auth, `{"status": "ok"}`. |
 
 **`POST /transcriptions`** (step 24; exact rules in `docs/steps/24-transcription-requests.md`
@@ -2216,6 +2236,8 @@ and handles text they wrote.
   transcript, the instructions or the output, and the server's error text is never copied
   (`tests/test_leaks.py` feeds marked values, including a server that echoes its input). The
   model server keeps whatever it keeps in its own logs; `docs/deploy.md` section 21 says so.
+  The API process's warm-up request (step 42) goes through the same `LocalEndpoint` and guard,
+  carries no transcript or instructions, and its failures are logged in earmark's words only.
 - **The token store** (step 40). Person tokens are `earmark_` plus `secrets.token_urlsafe(32)`
   (256 bits). earmark keeps only each token's SHA-256 (hex, in `tokens.token_sha256`); a
   plain hash is enough for 256 random bits, and the lookup is an indexed equality on it. The
@@ -2887,6 +2909,12 @@ Step planners should check these against current documentation instead of assumi
     memory unless `--gpu-memory-utilization` is set, which on the Spark's unified memory
     starves the worker. None of this ran on the Spark here; `docs/deploy.md` section 21 has the
     smoke test.
+13. **Warming the model** (step 42). It rests on Ollama keeping a runner whose `num_ctx` equals
+    the request's, and treating a request with no prompt as a load (read in its source at
+    v0.40.17 and v0.40.21). Any token holder can keep the model resident by calling the route
+    for as long as they keep calling, as with summaries but more cheaply; with
+    `OLLAMA_KEEP_ALIVE=10m` the memory returns ten minutes after the last call. Not run on
+    the Spark here.
 
 ## Re-scope decisions (2026-11-23)
 

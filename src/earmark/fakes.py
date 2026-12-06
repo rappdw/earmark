@@ -28,6 +28,7 @@ from earmark.models import (
     episode_key,
 )
 from earmark.pipeline.stages import Backends, OutgoingMail
+from earmark.summarize.base import WarmState
 from earmark.transcribe.base import (
     UnusableAudioError,
     asr_profile,
@@ -356,6 +357,18 @@ class FakeSummarizer(FakeStage[SummarizeCall]):
 class MeterCall:
     audio: Path
     max_seconds: float
+
+
+class FakeWarmer:
+    """Answers loading and records the label of each start; contacts nothing."""
+
+    state: WarmState = "loading"
+
+    def __init__(self) -> None:
+        self.starts: list[str] = []
+
+    def start(self, label: str, /) -> None:
+        self.starts.append(label)
 
 
 class FakeLevelMeter(FakeStage[MeterCall]):

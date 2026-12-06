@@ -879,11 +879,11 @@ def test_whoami(tmp_path: Path) -> None:
         for _ in range(5):
             response = v1.client.get("/v1/whoami")
             assert response.status_code == 200
-            assert response.json() == {"label": "operator", "api_version": "1.3"}
+            assert response.json() == {"label": "operator", "api_version": "1.4"}
             assert response.headers["Cache-Control"] == "no-store"
             assert list(response.json()) == ["label", "api_version"]
         assert _state(v1) == before
-        assert API_V1_VERSION == "1.3"
+        assert API_V1_VERSION == "1.4"
         assert v1.client.get("/v1/whoami").json()["api_version"] == API_V1_VERSION
         wrong = v1.client.get("/v1/whoami", headers={"Authorization": "Bearer not-the-token"})
         assert wrong.status_code == 401

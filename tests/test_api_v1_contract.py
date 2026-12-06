@@ -49,6 +49,7 @@ from tests.api_v1_examples import (
     STEP36_EXAMPLES,
     STEP37_EXAMPLES,
     STEP39_EXAMPLES,
+    STEP40_EXAMPLES,
     build_examples,
 )
 from tests.doc_helpers import between_markers, read_doc
@@ -57,7 +58,8 @@ from tests.test_docs import _assert_placeholders
 # Version 1.0 (step 36) was 6823155ddaee3f08f01abb72735a7f3390f9a987a8ab619cf891dc9f3fab419d.
 # Version 1.1 (step 37) was 89126dfad44ce1aa159548aa9226c3edac474f3c23c37d74c0afddb155ce9669.
 # Version 1.2 (step 39) was 1a14de4af55ee21d324d6952901d902d218250399e32a1e25966c35aa3a8e8fe.
-API_V1_SHA256 = "a1826e6ca0fdc874146da547ceb59b4494462f8bbee53edcc44ea0173a1bd0e6"
+# Version 1.3 (step 40) was a1826e6ca0fdc874146da547ceb59b4494462f8bbee53edcc44ea0173a1bd0e6.
+API_V1_SHA256 = "50cca8c13491d85e36ab7b46fa832907ffbcd4e03f355503232825a5931a7658"
 
 
 def _block() -> str:
@@ -261,17 +263,18 @@ def test_api_v1_summary_failures_stated() -> None:
 
 
 def test_api_v1_revisions_listed() -> None:
-    text = re.sub(r"\s+", " ", _block().split("\n## 18. ")[1])
+    text = re.sub(r"\s+", " ", _block().split("\n## 19. ")[1])
     assert "**1.0** (step 36" in text
     assert "**1.1** (step 37" in text
     assert "**1.2** (step 39" in text
     assert "**1.3** (step 40" in text
+    assert "**1.4** (step 42" in text
     assert "Additive" in text
 
 
 def test_api_v1_sections_are_numbered_in_order() -> None:
     numbers = [int(n) for n in re.findall(r"^## (\d+)\. ", _block(), re.MULTILINE)]
-    assert numbers == list(range(1, 19))
+    assert numbers == list(range(1, 20))
 
 
 def test_api_v1_step36_examples_still_hold(examples: dict[str, str]) -> None:
@@ -334,12 +337,19 @@ def test_api_v1_step39_examples_still_hold(examples: dict[str, str]) -> None:
             assert json.loads(current) == frozen, name
 
 
+def test_api_v1_step40_examples_still_hold(examples: dict[str, str]) -> None:
+    assert set(STEP40_EXAMPLES) == {"whoami-person", "forbidden"}
+    whoami = STEP40_EXAMPLES["whoami-person"]
+    assert json.loads(examples["whoami-person"]) == {**whoami, "api_version": API_V1_VERSION}
+    assert json.loads(examples["forbidden"]) == STEP40_EXAMPLES["forbidden"]
+
+
 def test_api_v1_version_stated() -> None:
     block = _block()
     assert "This is version 1 of the API" in block
     intro = read_doc("contract/api-v1.md").split("<!-- api-v1:begin -->")[0]
-    assert "Version 1.3 (step 40" in re.sub(r"\s+", " ", intro)
-    assert API_V1_VERSION == "1.3"
+    assert "Version 1.4 (step 42" in re.sub(r"\s+", " ", intro)
+    assert API_V1_VERSION == "1.4"
     _, whoami = _example("whoami")
     assert json.loads(whoami)["api_version"] == API_V1_VERSION
     assert f'`"{API_V1_VERSION}"`' in block
@@ -398,3 +408,25 @@ def test_api_v1_person_tokens_stated() -> None:
     ):
         assert needle in text, needle
     assert any(status == 403 for status, _ in _table_details())
+
+
+def test_api_v1_warm_stated() -> None:
+    text = _flat(18)
+    for needle in (
+        "POST /v1/summaries/warm",
+        "`loading`",
+        "`always_loaded`",
+        "202",
+        "Cache-Control: no-store",
+        "503",
+        "not read",
+        "any other",
+        "no job",
+        "shared",
+        "1.1",
+        "429",
+        "whoami",
+    ):
+        assert needle in text, needle
+    rows = re.findall(r"^\| 503 \| `.+?` \| (.+?) \|$", _block(), re.MULTILINE)
+    assert any("POST /v1/summaries/warm" in when for when in rows)

@@ -433,8 +433,8 @@ def test_person_token_on_v1_routes_is_not_403(tmp_path: Path) -> None:
 def test_whoami_person_label(tmp_path: Path) -> None:
     with v1_env(tmp_path) as v1:
         response = v1.client.get("/v1/whoami", headers=v1.person("alex"))
-        assert response.json() == {"label": "alex", "api_version": "1.3"}
-        assert API_V1_VERSION == "1.3"
+        assert response.json() == {"label": "alex", "api_version": "1.4"}
+        assert API_V1_VERSION == "1.4"
         assert response.headers["Cache-Control"] == "no-store"
         assert v1.client.get("/v1/whoami").json()["label"] == "operator"
 

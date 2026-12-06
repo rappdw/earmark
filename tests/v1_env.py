@@ -16,6 +16,7 @@ from earmark.fakes import FakeBackends, FakeTranscriber, make_fake_backends
 from earmark.jobs import JobStore
 from earmark.models import Job, Segment
 from earmark.pipeline.stages import Backends, Mailer, Notifier, OutgoingMail
+from earmark.summarize.base import Warmer
 from earmark.tokens import TokenStore
 from tests.factories import MutableClock
 from tests.multipart_helpers import audio
@@ -133,6 +134,7 @@ def v1_env(
     segments: Sequence[Segment] | None = None,
     backends_hook: Callable[[Backends], Backends] | None = None,
     settings_overrides: dict[str, Any] | None = None,
+    warmer: Warmer | None = None,
     **env_kwargs: Any,
 ) -> Iterator[V1Env]:
     fakes = fakes or make_fake_backends(tmp_path / "data")
@@ -159,6 +161,6 @@ def v1_env(
         allowed_recipients=allowed_recipients,
         **(settings_overrides or {}),
     )
-    app = create_app(settings, store=env.jobs, max_upload_bytes=max_upload_bytes)
+    app = create_app(settings, store=env.jobs, max_upload_bytes=max_upload_bytes, warmer=warmer)
     with TestClient(app, headers=AUTH) as client:
         yield V1Env(env, client, tmp_path / "data")

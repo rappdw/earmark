@@ -1085,3 +1085,75 @@ def test_token_missing_database_leaks_nothing(
     digest = token_sha256(token)
     assert digest not in text
     assert digest[:16] not in text
+
+
+# -- warming the summary model (step 42) ---------------------------------------------------
+
+
+def test_warm_leaks_nothing(tmp_path: Path, log_stream: io.StringIO) -> None:
+    from earmark.summarize.warm import OllamaWarmer
+    from earmark.tokens import TokenStore, token_sha256
+    from tests.llm_stub import LlmStub, ollama_error, ollama_load, ollama_version
+    from tests.multipart_helpers import Part, content_type, multipart_body
+    from tests.summary_env import summary_env
+    from tests.v1_env import TOKEN as V1_TOKEN
+
+    key = "sentinel-llm-key-42"
+    script = {
+        ("GET", "/api/version"): [ollama_version("0.40.21")] * 4,
+        ("POST", "/api/generate"): [
+            ollama_error(500, "MARKECHO the model server's own words"),
+            ollama_load(),
+            ollama_error(400, "MARKECHO again"),
+            ollama_load(),
+        ],
+    }
+    collected: list[str] = []
+    bodies = (
+        (b'{"transcript": "MARKWARMBODY-json"}', "application/json"),
+        (
+            multipart_body([Part("file", b"ID3MARKWARMBODY-audio" + bytes(40), "a.flac")]),
+            content_type(),
+        ),
+        (b"MARKWARMBODY-text", "text/plain"),
+    )
+    with (
+        LlmStub(script) as stub,
+        summary_env(
+            tmp_path,
+            backend="ollama",
+            stub=stub,
+            settings_overrides={"llm_api_key": key},
+        ) as v1,
+    ):
+        token = TokenStore(v1.jobs.database).add("alex")
+        person = {"Authorization": f"Bearer {token}"}
+        assert isinstance(v1.warmer, OllamaWarmer)
+        for i in range(4):
+            body, kind = bodies[i % 3]
+            who = person if i % 2 else {}
+            response = v1.client.post(
+                "/v1/summaries/warm", content=body, headers={**who, "Content-Type": kind}
+            )
+            assert response.status_code == 202
+            collected += [response.text, repr(sorted(response.headers.items()))]
+            assert v1.warmer.join(5)
+        assert len(stub.calls("POST", "/api/generate")) == 4
+        assert all(r.headers["authorization"] == f"Bearer {key}" for r in stub.requests)
+        assert stub.unscripted == []
+    logs = log_stream.getvalue()
+    assert "summary model warm-up for alex: loading" in logs
+    assert "summary model warm-up for operator: loading" in logs
+    assert "failed after" in logs
+    text = "\n".join([logs, *collected])
+    assert "MARKECHO" not in text
+    assert "MARKWARMBODY" not in text
+    assert key not in text
+    for secret in (V1_TOKEN, token):
+        assert secret not in text
+    random_part = token[len("earmark_") :]
+    for i in range(len(random_part) - 7):
+        assert random_part[i : i + 8] not in text, "a window of a token leaked"
+    digest = token_sha256(token)
+    assert digest not in text
+    assert digest[:16] not in text

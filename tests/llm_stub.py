@@ -184,6 +184,11 @@ def ollama_chat(
     return _json(200, data, **kwargs)
 
 
+def ollama_load(model: str = "example-model:local") -> StubReply:
+    """The 200 answer to a load request (an empty prompt): one JSON object, done_reason load."""
+    return _json(200, {"model": model, "done": True, "done_reason": "load"})
+
+
 OLLAMA_TOO_LONG_TEXT = (
     "the prompt is longer than the context length currently available to the model; shorten "
     "the prompt, adjust the context length in settings, or use a model with a longer context "

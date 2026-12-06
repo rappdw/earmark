@@ -35,8 +35,10 @@ def call_asgi(
     chunks: Sequence[bytes] = (),
     disconnect_after: int | None = None,
     on_receive: Callable[[int], None] | None = None,
+    on_send: Callable[[dict[str, Any]], None] | None = None,
 ) -> AsgiResult:
-    """Run one request. ``on_receive(n)`` runs before message ``n`` (0-based) is returned."""
+    """Run one request. ``on_receive(n)`` runs before message ``n`` (0-based) is returned;
+    ``on_send(message)`` runs for each message the app sends, before it is recorded."""
     raw_headers = [
         (name.lower().encode("latin-1"), value.encode("latin-1"))
         for name, value in (headers or {}).items()
@@ -75,6 +77,8 @@ def call_asgi(
         return {"type": "http.disconnect"}
 
     async def send(message: dict[str, Any]) -> None:
+        if on_send is not None:
+            on_send(message)
         result.sent.append(message)
         if message["type"] == "http.response.start":
             result.status = message["status"]

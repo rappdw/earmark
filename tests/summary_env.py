@@ -13,7 +13,9 @@ from earmark.jobs import JobStore, NewJob
 from earmark.models import Job, SummaryFields, SummaryInput, SummaryResult, summary_input_bytes
 from earmark.pipeline.stages import Backends
 from earmark.staging import Staging
+from earmark.summarize.base import Warmer
 from earmark.summarize.build import build_summarizer
+from earmark.summarize.warm import build_warmer
 from tests.llm_stub import LlmStub
 from tests.v1_env import V1Env, v1_env
 
@@ -23,6 +25,8 @@ INSTRUCTIONS = "Summarise the decisions as a Markdown list."
 
 class SummaryEnv(V1Env):
     """A V1Env with ``post_summary`` and ``summary`` helpers."""
+
+    warmer: Warmer | None = None
 
     def post_summary(
         self,
@@ -63,10 +67,16 @@ def summary_input(transcript: str = TRANSCRIPT, instructions: str = INSTRUCTIONS
 
 @contextmanager
 def summary_env(
-    tmp_path: Path, *, backend: str = "fake", stub: LlmStub | None = None, **kwargs: Any
+    tmp_path: Path,
+    *,
+    backend: str = "fake",
+    stub: LlmStub | None = None,
+    warmer: Warmer | None = None,
+    **kwargs: Any,
 ) -> Iterator[SummaryEnv]:
     """``v1_env`` with summaries on. A real backend gets a loopback URL (and, for ollama, a
-    context) by default; with ``stub`` the worker's summarizer is the real client over it."""
+    context) by default; with ``stub`` the worker's summarizer, and the API's warmer unless
+    ``warmer`` is given, are the real clients over it."""
     overrides: dict[str, Any] = {"llm_backend": backend, "llm_model": "example-model"}
     if backend in ("ollama", "llama_cpp", "vllm"):
         overrides["llm_base_url"] = "http://127.0.0.1:11434"
@@ -86,9 +96,16 @@ def summary_env(
         built.append(summarizer)
         return replace(backends, summarizer=summarizer)
 
+    if stub is not None and warmer is None and backend != "none":
+        settings = Settings(_env_file=None, data_dir=tmp_path / "data", **overrides)
+        warmer = build_warmer(settings, transport=stub.transport)
     try:
-        with v1_env(tmp_path, settings_overrides=overrides, backends_hook=chain, **kwargs) as base:
-            yield SummaryEnv(base.env, base.client, base.data_dir)
+        with v1_env(
+            tmp_path, settings_overrides=overrides, backends_hook=chain, warmer=warmer, **kwargs
+        ) as base:
+            env = SummaryEnv(base.env, base.client, base.data_dir)
+            env.warmer = warmer
+            yield env
     finally:
         for summarizer in built:
             summarizer.close()
