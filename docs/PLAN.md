@@ -97,7 +97,7 @@ Update this table when a step passes verification. Each step is one commit title
 | 38 | Mail sign-in with OAuth (XOAUTH2) from a mail file | 37b | done |
 | 39 | Two-channel calls on /v1, and whoami | 38 | done |
 | 40 | A token for each person on /v1 | 39 | done |
-| 41 | Token commands never make a database; CTranslate2 build cached | 40 | todo |
+| 41 | Token commands never make a database; CTranslate2 build cached | 40 | done |
 | 42 | Warm the summary model: POST /v1/summaries/warm | 40 | todo |
 
 Steps 01–05 are strictly sequential and end with a walking skeleton: the whole pipeline

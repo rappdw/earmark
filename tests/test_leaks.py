@@ -1055,3 +1055,33 @@ def test_person_tokens_leak_nothing(tmp_path: Path, log_stream: io.StringIO) -> 
     assert "revoked token (alex)" in logs
     assert "token alex may use only /v1" in logs
     assert owner not in logs
+
+
+def test_token_missing_database_leaks_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from earmark.cli import app
+    from earmark.tokens import new_token, token_sha256
+
+    marked = "marked-api-token-0123456789"
+    monkeypatch.setenv("EARMARK_API_TOKEN", marked)
+    monkeypatch.setenv("EARMARK_LOG_LEVEL", "DEBUG")
+    runner = CliRunner()
+    token = new_token()
+    out: list[str] = []
+    for argv in (["add", token], ["rotate", token], ["revoke", token], ["list"]):
+        result = runner.invoke(app, ["token", *argv])
+        assert result.exit_code == 1
+        out.extend((result.stdout, result.stderr))
+    text = "\n".join(out)
+    assert not (tmp_path / "data").exists()
+    assert token not in text
+    assert marked not in text
+    random_part = token[len("earmark_") :]
+    for i in range(len(random_part) - 7):
+        assert random_part[i : i + 8] not in text
+    digest = token_sha256(token)
+    assert digest not in text
+    assert digest[:16] not in text

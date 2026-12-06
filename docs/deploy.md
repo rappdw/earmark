@@ -435,6 +435,15 @@ Notes:
 - `hf_xet` writes its own logs under `$HF_HOME/xet/logs/`, and Hugging Face telemetry is off
   by default (section 17).
 - Record the build time and the image size; runbook phase 3 asks for them.
+- **The build cache.** CTranslate2 is compiled in its own stage (`ct2`), which reads nothing
+  from the checkout. After a `git pull` that changes only earmark's code or its locked
+  dependencies, `docker compose build` rebuilds only the light layers: the venv sync, the
+  swap, and the runtime copies and checks. A new `CT2_VERSION` or `CUDA_ARCH`, a new base
+  image or uv image, `--no-cache`, or a pruned build cache (`docker builder prune`, or
+  BuildKit's garbage collection, which can evict the large CUDA layers) compiles it again.
+  The first build after this change (step 41) compiles it once more. That a source change
+  reuses the cached compile is not yet confirmed on the Spark; check it the first time by
+  watching for `CACHED` on the `ct2` step.
 
 ### 7.2 Without a GPU
 
@@ -479,7 +488,8 @@ sees the GB10, or transcribes.
 nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv,noheader  # NVIDIA GB10, 12.1, ...
 docker compose version                                                      # 2.30 or later
 
-# 1. Build. The log shows "-- CUDA architectures: 121". It takes a long time (unmeasured).
+# 1. Build. When CTranslate2 is compiled the log shows "-- CUDA architectures: 121"; a cached
+#    build shows that step as CACHED. A compile takes a long time (unmeasured).
 docker compose build worker
 
 # 2. The CUDA build is the one in the venv, and the image has no uv that could undo it
@@ -1250,11 +1260,38 @@ server's own database, so run them where it is, and never against a client-mode
 `EARMARK_API_URL`:
 
 ```bash
-docker compose exec api earmark token add alex
+docker compose run --rm worker token add alex
 ```
 
-Under systemd, run it as the service user with the service's environment, for example
-`sudo -u earmark ... earmark token add alex`.
+`docker compose exec api earmark token add alex` does the same while the API runs, because
+both containers share the `data` volume. Under systemd, run it as the service user with the
+service's environment, for example `sudo -u earmark ... earmark token add alex`.
+
+- **Check the database.** Each command first writes the database it used to stderr, for
+  example `database: /data/earmark.db`. Check it.
+- **Run on the host by mistake.** A bare `earmark token ...` on the host looks for
+  `./data/earmark.db`, relative to the current directory. Without one it stops with
+  `earmark token: no earmark database at /path/to/data/earmark.db (EARMARK_DATA_DIR);
+  nothing was created.` and the compose form of the same command, and creates nothing.
+- **A stray `data/` on the host.** An earlier host command (`earmark submit`, or
+  `earmark jobs` before step 34) may have created `./data/earmark.db` in the checkout. Under
+  compose, the service's data is the `earmark_data` volume (`docker volume ls`), not that
+  directory. If the `database:` line names a path under the checkout, not `/data/...`, a
+  token issued there never worked: issue it again in the container. To remove the stray copy,
+  first check that `docker compose config` shows the services' `/data` as the `data` volume
+  (not a bind mount of `./data`), then `rm -r ./data` in the checkout. On a native install
+  `./data` may be the real data (section 19.3); do not delete it.
+- **An optional alias on the Spark:**
+
+  ```bash
+  alias earmark='docker compose -f /path/to/earmark/compose.yaml run --rm worker'
+  ```
+
+  Every `earmark` then starts a fresh worker container, on the GPU image, and takes a few
+  seconds. Host files are not visible inside it. `transcript ... > file` needs `-T`, so use
+  `docker compose run --rm -T worker transcript ...` for that. Never run `serve` or `worker`
+  through it, which would start a second service. `\earmark` or `uv run earmark` still runs
+  the host's copy.
 
 - **Issuing.** The token is printed once, on its own line, and earmark keeps only its hash, so
   a lost token is rotated, not recovered. A label is 1 to 32 characters of `a-z`, `0-9` and

@@ -20,6 +20,7 @@ from earmark.tokens import (
     LABEL_TAKEN,
     NOTHING_TO_REVOKE,
     TokenStore,
+    new_token,
     token_sha256,
 )
 from tests.factories import new_v1_job
@@ -200,24 +201,130 @@ def test_list_shows_no_secret(data: Path) -> None:
     assert "kim  revoked (jobs kept)  " in runner.invoke(app, ["token", "list"]).stdout
 
 
-@pytest.mark.parametrize("command", ["add", "rotate", "revoke", "list"])
-def test_token_needs_an_existing_database(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+COMMANDS = ["add", "rotate", "revoke", "list"]
+
+
+def _argv(command: str, label: str = "dan", *extra: str) -> list[str]:
+    return ["token", command, *([] if command == "list" else [label]), *extra]
+
+
+def _snapshot(root: Path) -> dict[str, tuple[str, int, int]]:
+    out: dict[str, tuple[str, int, int]] = {}
+    for path in sorted(root.rglob("*")):
+        st = path.lstat()
+        kind = "d" if path.is_dir() else "f"
+        out[str(path.relative_to(root))] = (kind, 0 if kind == "d" else st.st_size, st.st_mtime_ns)
+    return out
+
+
+def _no_database_lines(path: Path, args: str) -> list[str]:
+    return [
+        f"earmark token: no earmark database at {path} (EARMARK_DATA_DIR); nothing was created.",
+        "  Under docker compose, run it in the worker container: "
+        f"docker compose run --rm worker token {args}",
+        "  On a native install, run it as the service's user with the service's EARMARK_DATA_DIR.",
+    ]
+
+
+def _layout(tmp_path: Path, layout: str) -> None:
+    if layout == "empty":
+        (tmp_path / "data").mkdir()
+    elif layout == "strays":
+        (tmp_path / "data" / "staging").mkdir(parents=True)
+        (tmp_path / "data" / "staging" / "x").write_bytes(b"x")
+        (tmp_path / "data" / "earmark.db-wal").write_bytes(b"")
+        (tmp_path / "data" / "earmark.db-shm").write_bytes(b"")
+
+
+@pytest.mark.parametrize("layout", ["absent", "empty", "strays"])
+@pytest.mark.parametrize("command", COMMANDS)
+def test_token_without_database_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, layout: str
 ) -> None:
     monkeypatch.setenv("EARMARK_API_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("EARMARK_API_TOKEN", "t")
-    args = ["token", command, *([] if command == "list" else ["alex"])]
-    result = runner.invoke(app, args)
+    _layout(tmp_path, layout)
+    before = _snapshot(tmp_path)
+    result = runner.invoke(app, _argv(command))
     assert result.exit_code == 1
-    assert "nothing was created" in result.stderr
-    assert "docker compose exec api earmark token" in result.stderr
     assert result.stdout == ""
+    args = "list" if command == "list" else f"{command} dan"
+    expected = _no_database_lines(tmp_path / "data" / "earmark.db", args)
+    assert result.stderr.splitlines() == expected
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    ("argv", "hint"),
+    [
+        (["add", "dan"], "add dan"),
+        (["rotate", "dan"], "rotate dan"),
+        (["revoke", "dan"], "revoke dan"),
+        (["revoke", "dan", "--keep-jobs"], "revoke dan --keep-jobs"),
+        (["list"], "list"),
+        (["add", "operator"], "add operator"),
+        (["add", "a b"], "add <label>"),
+        (["add", "Alex"], "add <label>"),
+        (["add", ""], "add <label>"),
+        (["add", "--", "-x"], "add <label>"),
+    ],
+)
+def test_token_without_database_hint_repeats_command(
+    tmp_path: Path, argv: list[str], hint: str
+) -> None:
+    result = runner.invoke(app, ["token", *argv])
+    assert result.exit_code == 1
+    assert result.stderr.splitlines()[1].endswith(f"docker compose run --rm worker token {hint}")
     assert not (tmp_path / "data").exists()
-    (tmp_path / "data").mkdir()
-    again = runner.invoke(app, args)
-    assert again.exit_code == 1
-    assert "nothing was created" in again.stderr
-    assert list((tmp_path / "data").iterdir()) == []
+
+
+@pytest.mark.parametrize("command", ["add", "rotate", "revoke"])
+def test_token_without_database_hint_never_has_a_token(command: str) -> None:
+    token = new_token()
+    result = runner.invoke(app, ["token", command, token])
+    assert result.exit_code == 1
+    assert f"token {command} <label>" in result.stderr
+    assert token not in result.stderr + result.stdout
+    random_part = token[len("earmark_") :]
+    for i in range(len(random_part) - 7):
+        assert random_part[i : i + 8] not in result.stderr
+
+
+def test_token_without_database_names_configured_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EARMARK_DATA_DIR", "elsewhere/d")
+    result = runner.invoke(app, ["token", "list"])
+    assert result.exit_code == 1
+    assert str(tmp_path / "elsewhere/d/earmark.db") in result.stderr
+    assert not (tmp_path / "elsewhere").exists()
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_token_commands_name_the_database(data: Path, command: str) -> None:
+    if command != "add":
+        assert runner.invoke(app, ["token", "add", "alex"]).exit_code == 0
+    result = runner.invoke(app, _argv(command, "alex"))
+    assert result.exit_code == 0, result.stderr
+    line = f"database: {(data / 'earmark.db').absolute()}"
+    assert result.stderr.splitlines().count(line) == 1
+    assert "database:" not in result.stdout
+    if command in ("add", "rotate"):
+        assert TOKEN_LINE.fullmatch(result.stdout)
+
+
+def test_token_taken_label_names_the_database(data: Path) -> None:
+    assert runner.invoke(app, ["token", "add", "alex"]).exit_code == 0
+    result = runner.invoke(app, ["token", "add", "alex"])
+    assert result.exit_code == 1
+    assert LABEL_TAKEN.format(label="alex") in result.stderr
+    assert f"database: {(data / 'earmark.db').absolute()}" in result.stderr
+
+
+def test_token_invalid_label_has_no_database_line(data: Path) -> None:
+    result = runner.invoke(app, ["token", "add", "Alex"])
+    assert result.exit_code == 2
+    assert "database:" not in result.stderr
 
 
 def test_add_ignores_api_url_and_makes_no_http_call(

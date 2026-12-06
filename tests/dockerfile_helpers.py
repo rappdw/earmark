@@ -59,3 +59,18 @@ def runtime_stage_lines(text: str) -> list[str]:
     lines = logical_lines(text)
     last_from = max(i for i, line in enumerate(lines) if line.split()[0].upper() == "FROM")
     return lines[last_from:]
+
+
+def stage_bases(text: str) -> dict[str, str]:
+    """Each named stage -> the image or stage its FROM names."""
+    return {stage: image for image, stage in froms(text) if stage}
+
+
+def stage_chain(text: str, stage: str) -> list[str]:
+    """The named stages from the first internal ancestor down to ``stage``, e.g.
+    stage_chain(gpu, "ct2") == ["devel", "ct2"]. Stops at an external image."""
+    bases = stage_bases(text)
+    chain = [stage]
+    while bases[chain[0]] in bases:
+        chain.insert(0, bases[chain[0]])
+    return chain

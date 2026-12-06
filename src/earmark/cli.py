@@ -110,28 +110,72 @@ token_app = typer.Typer(
     help="Issue, rotate and revoke the /v1 tokens of other people.",
 )
 app.add_typer(token_app, name="token")
-RUN_IN_API_HINT: Final = (
-    "  Run it where the service's database is: docker compose exec api earmark token ..."
+NO_DATABASE_MESSAGE: Final = (
+    "earmark token: no earmark database at {path} (EARMARK_DATA_DIR); nothing was created."
 )
+COMPOSE_RUN_HINT: Final = (
+    "  Under docker compose, run it in the worker container: docker compose run --rm worker "
+    "token {args}"
+)
+NATIVE_RUN_HINT: Final = (
+    "  On a native install, run it as the service's user with the service's EARMARK_DATA_DIR."
+)
+DATABASE_LINE: Final = "database: {path}"
+LABEL_PLACEHOLDER: Final = "<label>"
 
 
-def _token_store_or_exit(command: str) -> tuple[Settings, "JobStore"]:
+def token_hint_args(command: str, label: str | None = None, *, keep_jobs: bool = False) -> str:
+    """The subcommand and arguments, safe to print: a label that is not a valid label (so
+    never a token, which has '_' and capitals) or that starts with '-' becomes '<label>'."""
+    from earmark.tokens import LABEL_RE
+
+    if label is None:
+        return command
+    shown = label if LABEL_RE.fullmatch(label) and not label.startswith("-") else LABEL_PLACEHOLDER
+    return f"{command} {shown}" + (" --keep-jobs" if keep_jobs else "")
+
+
+def _no_token_database_exit(path: Path, args: str) -> NoReturn:
+    typer.echo(NO_DATABASE_MESSAGE.format(path=path), err=True)
+    typer.echo(COMPOSE_RUN_HINT.format(args=args), err=True)
+    typer.echo(NATIVE_RUN_HINT, err=True)
+    raise typer.Exit(code=1)
+
+
+def _token_store_or_exit(
+    command: str, *, label: str | None = None, keep_jobs: bool = False
+) -> tuple[Settings, "JobStore"]:
     """Settings and the existing local job store. Ignores EARMARK_API_URL: a token is issued
     into the database the server reads, or not at all."""
-    from earmark.db import MissingDatabaseError
+    from earmark.db import MissingDatabaseError, database_path
     from earmark.jobs import open_existing_job_store
 
     settings = _load_or_exit()
     configure_logging(settings.log_level, settings.secret_values())
+    path = database_path(settings.data_dir).absolute()
+    args = token_hint_args(command, label, keep_jobs=keep_jobs)
+    if not path.is_file():
+        _no_token_database_exit(path, args)
     try:
         return settings, open_existing_job_store(settings)
-    except MissingDatabaseError as exc:
-        typer.echo(f"earmark token: {exc}; nothing was created.", err=True)
-        typer.echo(RUN_IN_API_HINT, err=True)
-        raise typer.Exit(code=1) from None
+    except MissingDatabaseError:
+        _no_token_database_exit(path, args)
     except (DatabaseSetupError, sqlite3.Error, OSError) as exc:
         typer.echo(f"earmark token: cannot open the job store: {exc}", err=True)
         raise typer.Exit(code=1) from None
+
+
+def _say_database(store: "JobStore") -> None:
+    typer.echo(DATABASE_LINE.format(path=store.database.path.absolute()), err=True)
+
+
+def _check_label_or_exit(label: str) -> None:
+    from earmark.tokens import LabelError, check_label
+
+    try:
+        check_label(label)
+    except LabelError as exc:
+        _token_error_exit(exc)
 
 
 def _token_error_exit(exc: Exception) -> NoReturn:
@@ -146,7 +190,9 @@ def token_add(label: Annotated[str, typer.Argument(help="Who the token is for.")
     """Issue a /v1 token for a person. The token is printed once; only its hash is kept."""
     from earmark.tokens import TokenError, TokenStore
 
-    _, store = _token_store_or_exit("add")
+    _, store = _token_store_or_exit("add", label=label)
+    _check_label_or_exit(label)
+    _say_database(store)
     try:
         token = TokenStore(store.database).add(label)
     except TokenError as exc:
@@ -166,7 +212,9 @@ def token_rotate(label: Annotated[str, typer.Argument(help="Whose token to repla
     """Replace a person's token. The old one stops at once and the jobs are kept."""
     from earmark.tokens import TokenError, TokenStore
 
-    _, store = _token_store_or_exit("rotate")
+    _, store = _token_store_or_exit("rotate", label=label)
+    _check_label_or_exit(label)
+    _say_database(store)
     try:
         token = TokenStore(store.database).rotate(label)
     except TokenError as exc:
@@ -196,7 +244,9 @@ def token_revoke(
     from earmark.tokens import TokenError, TokenStore
     from earmark.v1_jobs import purge_owner_jobs
 
-    settings, store = _token_store_or_exit("revoke")
+    settings, store = _token_store_or_exit("revoke", label=label, keep_jobs=keep_jobs)
+    _check_label_or_exit(label)
+    _say_database(store)
     purged = failed = running = errors = 0
     try:
         outcome = TokenStore(store.database).revoke(label, keep_jobs=keep_jobs)
@@ -245,6 +295,7 @@ def token_list() -> None:
     from earmark.tokens import TokenStore
 
     _, store = _token_store_or_exit("list")
+    _say_database(store)
     try:
         infos = TokenStore(store.database).list()
     except (sqlite3.Error, OSError) as exc:

@@ -450,10 +450,17 @@ phase 7 if you chose one: `https://earmark.example.com:8443/transcriptions`.
 - Keep `.env` in a password manager.
 - Upgrade with `git pull && docker compose build && docker compose up -d`, then repeat smoke
   steps 2 and 4.
+- After an upgrade that changes only code, `docker compose build` reuses the compiled
+  CTranslate2 (deploy section 7.1). Note whether the `ct2` step shows `CACHED`.
 - `docker compose stop` releases a running job back to the queue. Nothing is lost.
+- Tokens for other people: `docker compose run --rm worker token add <label>`, see
+  [deploy.md section 20.9](deploy.md#209-a-token-for-each-person). An `alias earmark=...` line
+  there saves typing, at the cost of a fresh container for each command, and a stray `./data`
+  on the host is checked and removed as it says.
 
 **Check:** after `docker compose stop` and `docker compose up -d`, `docker compose ps`
 shows `api` healthy, and `GET /jobs` still lists the earlier jobs.
+`docker compose run --rm worker token list` prints `database: /data/earmark.db` on stderr.
 
 ## Phase 11: Install the receiving skill on each PKA
 

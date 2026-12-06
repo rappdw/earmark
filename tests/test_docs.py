@@ -1749,9 +1749,38 @@ def test_deploy_doc_person_tokens() -> None:
         "/v1` only",
         "EARMARK_DATA_DIR",
         "remote ASR server",
+        "docker compose run --rm worker token add alex",
+        "database: /data/earmark.db",
+        "no earmark database at",
+        "alias earmark='docker compose -f",
+        "fresh worker container",
+        "earmark_data",
     ):
         assert needle in text, needle
     assert '"api_version":"1.3"' in _flat(section(deploy, "### 20.8 Checking the token"))
+
+
+def test_deploy_doc_gpu_build_cache() -> None:
+    text = _flat(section(read_doc("docs/deploy.md"), "## 7. "))
+    for needle in (
+        "CT2_VERSION",
+        "CUDA_ARCH",
+        "--no-cache",
+        "docker builder prune",
+        "once more",
+        "not yet confirmed",
+    ):
+        assert needle in text, needle
+
+
+def test_runbook_tokens_through_container() -> None:
+    text = _flat(section(read_doc("docs/runbook-spark.md"), "## Phase 10"))
+    for needle in (
+        "docker compose run --rm worker token",
+        "alias earmark=",
+        "deploy.md#209-a-token-for-each-person",
+    ):
+        assert needle in text, needle
 
 
 # --- step 37: summaries -------------------------------------------------------------------

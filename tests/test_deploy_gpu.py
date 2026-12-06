@@ -15,6 +15,8 @@ from tests.dockerfile_helpers import (
     froms,
     instructions,
     logical_lines,
+    stage_bases,
+    stage_chain,
     stage_lines,
 )
 
@@ -22,6 +24,7 @@ TEXT = (ROOT / "Dockerfile.gpu").read_text()
 CPU_TEXT = (ROOT / "Dockerfile").read_text()
 LINES = logical_lines(TEXT)
 RUNS = instructions(TEXT, "RUN")
+CT2 = stage_lines(TEXT, "ct2")
 BUILD = stage_lines(TEXT, "build")
 RUNTIME = stage_lines(TEXT, "runtime")
 CTRANSLATE2_ROOT = "/opt/ctranslate2"
@@ -77,8 +80,8 @@ def test_gpu_cuda_arch_from_build_arg() -> None:
     assert re.findall(r"CMAKE_CUDA_ARCHITECTURES\S*", TEXT) == [
         'CMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}"'
     ]
-    assert "ARG CUDA_ARCH=121" in LINES[: LINES.index(BUILD[0])]
-    assert BUILD.index("ARG CUDA_ARCH") < BUILD.index(configure)
+    assert "ARG CUDA_ARCH=121" in LINES[: LINES.index(CT2[0])]
+    assert CT2.index("ARG CUDA_ARCH") < CT2.index(configure)
 
 
 def _locked_ctranslate2() -> str:
@@ -88,10 +91,11 @@ def _locked_ctranslate2() -> str:
 
 
 def test_gpu_ct2_version_matches_lock() -> None:
-    assert f"ARG CT2_VERSION=v{_locked_ctranslate2()}" in LINES[: LINES.index(BUILD[0])]
-    assert "ARG CT2_VERSION" in BUILD
+    before_first_stage = LINES[: LINES.index(next(x for x in LINES if x.startswith("FROM ")))]
+    assert f"ARG CT2_VERSION=v{_locked_ctranslate2()}" in before_first_stage
+    assert "ARG CT2_VERSION" in CT2
     assert "ARG CT2_VERSION" in RUNTIME
-    assert BUILD.index("ARG CT2_VERSION") < BUILD.index(_configure())
+    assert CT2.index("ARG CT2_VERSION") < CT2.index(_configure())
 
 
 def test_gpu_attribution() -> None:
@@ -118,20 +122,25 @@ def test_gpu_no_pip() -> None:
             assert line[: match.start()].rstrip().endswith("uv"), line
 
 
+def _uv_pip_parts(stage: list[str]) -> list[str]:
+    runs = [x for x in stage if x.startswith("RUN ") and "uv pip install" in x]
+    assert len(runs) == 1
+    return [p.strip() for p in runs[0].split("&&") if "uv pip install" in p]
+
+
 def test_gpu_uv_pip_installs() -> None:
-    installs = [r for r in RUNS if "uv pip install" in r]
-    assert len(installs) == 1  # one RUN holds both, joined with &&
-    parts = [p.strip() for p in installs[0].split("&&") if "uv pip install" in p]
     build_venv = (
         "uv pip install --python /opt/ct2-build/bin/python "
         "-r /tmp/ct2/python/install_requirements.txt"
     )
     swap = (
+        "RUN --mount=type=cache,target=/root/.cache/uv "
         "uv pip install --python /app/.venv/bin/python --no-deps --reinstall "
         "/tmp/ct2-wheel/ctranslate2-*.whl"
     )
-    assert parts == [build_venv, swap]
-    for part in parts:
+    assert _uv_pip_parts(CT2) == [build_venv]
+    assert [" ".join(x.split()) for x in BUILD if "uv pip install" in x] == [swap]
+    for part in [build_venv, swap]:
         assert not re.search(r"\bctranslate2[=<>~ ]", part.replace("ctranslate2-*.whl", ""))
 
 
@@ -150,14 +159,15 @@ def test_gpu_python_matches_cpu_image() -> None:
 
 
 def test_gpu_bindings_build() -> None:
-    swap_run = _swap()
-    assert f"CTRANSLATE2_ROOT={CTRANSLATE2_ROOT} uv build --wheel --no-build-isolation" in swap_run
-    assert "--python /opt/ct2-build/bin/python" in swap_run
-    assert "uv venv /opt/ct2-build" in swap_run
-    assert swap_run.index("uv venv /opt/ct2-build") < swap_run.index(
-        "-r /tmp/ct2/python/install_requirements.txt"
+    run = _configure()
+    assert f"CTRANSLATE2_ROOT={CTRANSLATE2_ROOT} uv build --wheel --no-build-isolation" in run
+    assert "--python /opt/ct2-build/bin/python" in run
+    assert "--out-dir /opt/ct2-wheel" in run
+    assert (
+        run.index("uv venv /opt/ct2-build")
+        < run.index("-r /tmp/ct2/python/install_requirements.txt")
+        < run.index("uv build")
     )
-    assert swap_run.index("uv build") < swap_run.index("--reinstall")
 
 
 def test_gpu_venv_from_lock() -> None:
@@ -192,7 +202,11 @@ def test_gpu_no_uv_after_swap() -> None:
 
 
 def test_gpu_build_time_check() -> None:
-    copies = [i for i, line in enumerate(RUNTIME) if line.startswith("COPY --from=build")]
+    copies = [
+        i
+        for i, line in enumerate(RUNTIME)
+        if line.startswith(("COPY --from=build", "COPY --from=ct2"))
+    ]
     assert len(copies) == 3
     [check] = [
         line for line in RUNTIME if "/app/.venv/bin/python -c" in line and "ctranslate2" in line
@@ -213,7 +227,11 @@ def test_gpu_build_time_check() -> None:
 
 def test_gpu_youtube_build_time_check() -> None:
     """The runtime stage runs the venv's Deno and imports yt-dlp: no network, no uv."""
-    copies = [i for i, line in enumerate(RUNTIME) if line.startswith("COPY --from=build")]
+    copies = [
+        i
+        for i, line in enumerate(RUNTIME)
+        if line.startswith(("COPY --from=build", "COPY --from=ct2"))
+    ]
     [check] = [line for line in RUNTIME if "/app/.venv/bin/deno --version" in line]
     assert check.startswith("RUN ")
     assert "import yt_dlp, yt_dlp_ejs" in check
@@ -240,22 +258,26 @@ def test_gpu_images_pinned() -> None:
 
 def test_gpu_cuda_bases() -> None:
     cuda = [(i, s) for i, s in froms(TEXT) if i.startswith("nvidia/cuda:")]
-    assert [s for _, s in cuda] == ["build", "runtime"]
+    assert [s for _, s in cuda] == ["devel", "runtime"]
     tags = [i.split(":", 1)[1].split("@", 1)[0] for i, _ in cuda]
     versions = {tuple(int(n) for n in t.split("-", 1)[0].split(".")) for t in tags}
     assert len(versions) == 1
     assert versions.pop() >= (12, 9)
     assert tags[0].endswith("-cudnn-devel-ubuntu24.04")
     assert tags[1].endswith("-cudnn-runtime-ubuntu24.04")
-    assert [s for _, s in froms(TEXT)] == ["uv", "build", "runtime"]
+    assert [s for _, s in froms(TEXT)] == ["uv", "devel", "ct2", "build", "runtime"]
 
 
 def test_gpu_runtime_libs() -> None:
     joined = " ".join(RUNTIME)
     assert "libopenblas0-pthread" in joined
     assert "libgomp1" in joined
-    for source in ("/opt/python", "/opt/ctranslate2/lib", "/app/.venv"):
-        assert f"COPY --from=build {source} {source}" in RUNTIME
+    for stage, source in (
+        ("build", "/opt/python"),
+        ("ct2", "/opt/ctranslate2/lib"),
+        ("build", "/app/.venv"),
+    ):
+        assert f"COPY --from={stage} {source} {source}" in RUNTIME
     assert "echo /opt/ctranslate2/lib > /etc/ld.so.conf.d/ctranslate2.conf" in joined
     assert "LD_LIBRARY_PATH=" not in TEXT
     assert "if id -u ubuntu >/dev/null 2>&1; then userdel --remove ubuntu; fi" in joined
@@ -279,3 +301,66 @@ def test_gpu_dockerfile_check_friendly() -> None:
     assert not TEXT.startswith("# syntax=")
     for line in instructions(TEXT, "FROM"):
         assert " AS " in line, line
+
+
+def test_gpu_stages() -> None:
+    assert [s for _, s in froms(TEXT)] == ["uv", "devel", "ct2", "build", "runtime"]
+    bases = stage_bases(TEXT)
+    assert bases["devel"].startswith("nvidia/cuda:")
+    assert "-devel-" in bases["devel"]
+    assert bases["ct2"] == "devel"
+    assert bases["build"] == "devel"
+    assert bases["runtime"].startswith("nvidia/cuda:")
+    assert "-runtime-" in bases["runtime"]
+
+
+def test_gpu_ct2_stage_reads_no_context() -> None:
+    chain = stage_chain(TEXT, "ct2")
+    assert chain == ["devel", "ct2"]
+    for stage in chain:
+        lines = stage_lines(TEXT, stage)
+        for line in lines:
+            word = line.split()[0].upper()
+            assert word != "ADD", line
+            if word == "COPY":
+                assert line.startswith("COPY --from=uv "), line
+            if word == "RUN":
+                assert "type=bind" not in line, line
+        args = [x for x in lines if x.split()[0].upper() == "ARG"]
+        assert set(args) <= {"ARG CT2_VERSION", "ARG CUDA_ARCH"}
+    assert "ARG CT2_VERSION" in stage_lines(TEXT, "ct2")
+    assert "ARG CUDA_ARCH" in stage_lines(TEXT, "ct2")
+    assert not [x for x in stage_lines(TEXT, "devel") if x.startswith("ARG ")]
+
+
+def test_gpu_ct2_builds_library_and_wheel() -> None:
+    assert _configure() in CT2
+    [wheel] = [x for x in CT2 if "uv build --wheel" in x]
+    assert "--out-dir /opt/ct2-wheel" in wheel
+    assert "rm -rf /tmp/ct2 /opt/ct2-build" in wheel
+    for stage in stage_chain(TEXT, "ct2"):
+        for line in stage_lines(TEXT, stage):
+            assert "/app/.venv" not in line.replace("UV_PROJECT_ENVIRONMENT=/app/.venv", ""), line
+            assert "uv sync" not in line, line
+
+
+def test_gpu_build_stage_takes_the_wheel() -> None:
+    copy = "COPY --from=ct2 /opt/ct2-wheel /tmp/ct2-wheel"
+    syncs = [i for i, x in enumerate(BUILD) if "uv sync" in x]
+    assert BUILD.index(copy) > max(syncs)
+    assert BUILD.index(copy) < BUILD.index(_swap())
+    assert not [x for x in BUILD if x.startswith("ARG ")]
+    assert not [x for x in BUILD if "git clone" in x or "cmake" in x]
+
+
+def test_gpu_runtime_copies() -> None:
+    assert [x for x in RUNTIME if x.startswith("COPY ")] == [
+        "COPY --from=build /opt/python /opt/python",
+        "COPY --from=ct2 /opt/ctranslate2/lib /opt/ctranslate2/lib",
+        "COPY --from=build /app/.venv /app/.venv",
+    ]
+
+
+def test_gpu_nothing_after_swap_syncs() -> None:
+    for line in LINES[_swap_run_index() + 1 :]:
+        assert not re.search(r"\buv\s+(sync|run)\b", line), line

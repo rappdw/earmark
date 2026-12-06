@@ -876,6 +876,12 @@ Step 05; exact signatures in `docs/steps/05-worker.md`.
     (`jobs.open_existing_job_store`, step 34). A missing data directory or database is an
     error that names `EARMARK_DATA_DIR`, and nothing is created. `serve`, `worker` and
     `submit` create both, as before.
+  - `earmark token add|rotate|revoke|list` (steps 40 and 41) never create the data directory,
+    the database, or a WAL or journal file. Without `EARMARK_DATA_DIR/earmark.db` they exit 1
+    with a message naming the path and the setting and the compose form of the same command
+    (`docker compose run --rm worker token …`, never with a token in it). With it, each writes
+    `database: <absolute path>` to stderr before it acts (after the label check, for the
+    three that take a label); stdout carries only the token for `add` and `rotate`.
 - **Startup.** `build_worker` sweeps `data/downloads/` of every file not belonging to a
   `running` job, before the first poll.
 
@@ -2041,8 +2047,13 @@ Step 16; exact files in `docs/steps/16-deploy-shortcut.md` section 4, operator g
   - `.dockerignore` is an allow-list: `pyproject.toml`, `uv.lock`, `.python-version`,
     `README.md`, `src/`. Both Dockerfiles use it.
 - **GPU image** (step 26; exact instructions in `docs/steps/26-gpu-image.md` section 4.1).
-  `Dockerfile.gpu` has stages `uv`, `build` and `runtime`, and carries earshot's
-  attribution comment.
+  `Dockerfile.gpu` has stages `uv`, `devel`, `ct2`, `build` and `runtime` (step 41; `uv`,
+  `build` and `runtime` before it), and carries earshot's attribution comment. `devel` is the
+  CUDA devel base with uv, the build packages and the uv-managed Python; `ct2` and `build`
+  both start from it. `ct2` builds CTranslate2 and its wheel and reads nothing from the build
+  context, so its layers depend only on the base image, uv, Python, `CT2_VERSION` and
+  `CUDA_ARCH`, and a change under `src/` or to `pyproject.toml`/`uv.lock` does not rebuild
+  it.
   - Bases, pinned by digest: `nvidia/cuda:12.9.1-cudnn-devel-ubuntu24.04` to build and
     `nvidia/cuda:12.9.1-cudnn-runtime-ubuntu24.04` to run (CUDA 12.9.1, cuBLAS 12.9.1.4, cuDNN
     9.10.2.21; CUDA 12.9 is the first toolkit with `sm_121`), and the same uv image as the
@@ -2056,14 +2067,17 @@ Step 16; exact files in `docs/steps/16-deploy-shortcut.md` section 4, operator g
   - CTranslate2: the tag `CT2_VERSION` (a global build argument, default `v` plus the
     locked version, `v4.9.0`) is cloned and built with the recipe's flags and
     `-DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}"` (default `121`). It is installed under
-    `/opt/ctranslate2`. Its Python wheel is built against the venv's interpreter, with the
-    tag's own `install_requirements.txt` (pybind11) in a throwaway build venv. Then it is
-    swapped in with `uv pip install --python /app/.venv/bin/python --no-deps --reinstall`,
+    `/opt/ctranslate2`. Its Python wheel is built with the same uv-managed CPython 3.13.18
+    the venv uses (both come from `devel`), with the tag's own `install_requirements.txt`
+    (pybind11) in a throwaway build venv, into `/opt/ct2-wheel`; all of this is the `ct2`
+    stage (step 41). The `build` stage runs its two `uv sync` lines, copies the wheel from
+    `ct2`, and swaps it in with
+    `uv pip install --python /app/.venv/bin/python --no-deps --reinstall`,
     which also removes the PyPI wheel's bundled `ctranslate2.libs/`. No uv command runs
     after the swap, and the runtime stage has no uv at all, because `uv sync` and `uv run`
     put the locked PyPI wheel back (checked in step 26's research). No `pip` runs anywhere.
-  - Runtime: `/opt/python`, `/app/.venv` and `/opt/ctranslate2/lib` are copied from the
-    build stage, with `libopenblas0-pthread`, `libgomp1` and `ca-certificates` installed.
+  - Runtime: `/opt/python` and `/app/.venv` are copied from the build stage and
+    `/opt/ctranslate2/lib` from the `ct2` stage, with `libopenblas0-pthread`, `libgomp1` and `ca-certificates` installed.
     The base image's `ubuntu` user (UID 1000) is removed. User, `/data`, environment,
     entrypoint and command are the CPU image's.
   - Build-time check, in the runtime stage, with no GPU: `ctranslate2` and `faster_whisper`
@@ -2652,6 +2666,8 @@ Documents are tested against the code (step 16).
   - `CT2_VERSION` matching `uv.lock`;
   - the attribution;
   - the swap;
+  - the `ct2` stage and its base read nothing from the build context, and take no build
+    argument but `CT2_VERSION` and `CUDA_ARCH` (step 41);
   - no `pip install`, and no uv after the swap or at runtime;
   - the build-time check;
   - parity with the CPU runtime stage.
