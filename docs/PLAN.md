@@ -48,6 +48,12 @@ gpt-oss-120b took about 80 s, nearly all of it the 65 GB load; with the model lo
 earshot asks earmark to start that load early, when audio is sent for transcription and when a
 user opens a meeting that has no summary yet. Agreed with earshot on 2026-12-04.
 
+**Added on 2026-12-08 (step 43).** The operator wants to share a link (a YouTube video, a
+podcast episode) from the iPhone to earshot, and have the transcript appear in earshot's
+library. earmark already transcribes links, but only on the mail path, which a person's token
+cannot use. earshot asked on 2026-12-08; the shape below is earmark's proposal, accepted
+unchanged; the operator's go was given the same day through earshot.
+
 ## Status
 
 Update this table when a step passes verification. Each step is one commit titled
@@ -99,6 +105,7 @@ Update this table when a step passes verification. Each step is one commit title
 | 40 | A token for each person on /v1 | 39 | done |
 | 41 | Token commands never make a database; CTranslate2 build cached | 40 | done |
 | 42 | Warm the summary model: POST /v1/summaries/warm | 40 | done |
+| 43 | Transcribe a link on /v1: POST /v1/links | 42 | todo |
 
 Steps 01–05 are strictly sequential and end with a walking skeleton: the whole pipeline
 running end to end on fakes. After that, each step replaces one fake with a real
@@ -2418,6 +2425,90 @@ the summary does not wait for the load. Contract 1.4, additive.
 - `whoami` answers 1.4; the contract text, pin and examples are updated together.
 - `make check` passes. That the warm request loads gpt-oss-120b on the Spark is the operator's
   check, stated and not claimed.
+
+## Step 43: Transcribe a link on /v1: POST /v1/links
+
+**Goal.** A `/v1` client, with the operator's token or a person's, can submit a link (an Apple
+Podcasts episode, a YouTube video, a direct audio URL) and get its transcript back as a `/v1`
+job: no mail, no push. Contract 1.5, additive.
+
+**Inputs (earshot, 2026-12-08; operator go the same day).**
+- earshot will add an iOS share extension that submits the shared link at once, polls the job,
+  and puts the transcript in its library. It detects the route by `whoami` `api_version` >=
+  `"1.5"`, and treats a 404 from the route as a second sign of an older server.
+- Today the link sources exist only behind `POST /transcriptions`, which requires `to`, sends
+  mail, and refuses person tokens (403, "/v1 only"). That route stays exactly as it is.
+- earshot asked for two things to be pinned in the 1.5 text: (1) every fixed refusal and
+  failure text, listed in one place, so the app can show them verbatim; (2) whether `title` and
+  `source` are present as `null` on upload and call jobs, or absent, shown in the examples.
+
+**Build.**
+
+- **The route.** `POST /v1/links`, JSON body `{"url", "initial_prompt"?, "language"?}`;
+  `initial_prompt` and `language` mean and are checked exactly as on `POST /v1/transcriptions`.
+  Any other field is a 422, as elsewhere in `/v1`. Same token rules as the other `/v1` job
+  routes (operator and person tokens; 401 otherwise). Answers 202 `{"job_id"}` like
+  `POST /v1/transcriptions`.
+- **Checked at submit, synchronously.** The URL goes through `earmark.sources.parse_source_url`
+  (or its successor): a malformed URL, a scheme other than http and https, a user name or
+  password in the URL, a URL over 2048 characters, an apple.com link that is not an episode, a
+  whole-show Apple link, a YouTube link that is not one video, or one with no valid id, is a 422
+  with a fixed text. The texts in `earmark/resolve/apple.py` `MESSAGES` that still say only
+  Apple Podcasts links are supported are reworded for every route (the mail path's texts change
+  with them; check the mail path's tests and the Shortcut doc).
+- **The job.** A new `/v1` job kind for a link. The worker resolves or fetches the audio through
+  the existing stages (`earmark/fetch.py` for direct URLs and enclosures, with its scheme check,
+  private-address block and size cap; yt-dlp for YouTube, as step 32 set it up) and transcribes
+  it with the request's decode options. No deliver, no notify. The transcript is kept for its
+  client and read with `GET /v1/jobs/{id}/transcript`, and the job is deleted with `DELETE`,
+  as for an upload (1.3). Per-person ownership as in step 40: one person's link job, transcript
+  and cache are never another's.
+- **Dedupe** on owner + the canonical URL (`SourceUrl.url`: a youtu.be and a youtube.com link
+  to one video are one key) + the decode options, within `EARMARK_DEDUPE_WINDOW_S`, with the
+  same rules as a `/v1` upload.
+- **Failures after submit** are a failed job whose `error` is one of a fixed set of texts:
+  unreachable (no such host, connection or HTTP error, the response is not audio), too large
+  (over `EARMARK_MAX_AUDIO_MB`, naming the setting), refused (a private address; each YouTube
+  refusal of `earmark/youtube/ytdlp.py`; a subscriber-only Apple episode). The set is closed: an
+  error that is not one of them becomes a fixed generic text, never an exception's or a
+  server's text. Retries follow the existing `TransientError`/`PermanentError` rules.
+- **The job view.** `GET /v1/jobs/{id}` gains `title` (string or null: the feed's episode title
+  for Apple, the video title for YouTube, and for a direct URL the cleaned file name of its path
+  or null; one line, at most 200 characters, cleaned as untrusted text; set once resolved, null
+  before) and `source` (`"apple_podcasts"`, `"youtube"`, `"url"`). On upload, call and summary
+  jobs both fields are present and `null`, and the examples show it. `duration_s` as today.
+- **Logs.** A direct URL host-only, as on the mail path; a YouTube video by its id; never the
+  `initial_prompt`, the title or transcript text.
+- **whoami** answers `"1.5"`.
+- **The contract** (`contract/api-v1.md`, 1.5): a new section for `POST /v1/links` before
+  Revisions (which moves down one); section 5 gains `title` and `source`; a single list of every
+  fixed text the route can return, in the 422 and in a failed job's `error`, verbatim, pinned
+  like section 10; the 1.1 to 1.4 examples updated for the two new fields; a link example in
+  section 12; the hash pin updated.
+- **Docs.** `docs/deploy.md`: nothing new to set up on the Spark (the image has yt-dlp and Deno,
+  the worker already reaches the internet); a quick check with curl. Also fix 21.11, which says
+  earshot warms "when a meeting ends": earshot warms when it submits audio for transcription
+  and when a user opens a meeting with no summary (step 42's inputs). `docs/ARCHITECTURE.md`:
+  the new job kind and the two fields. `CLAUDE.md` and `README.md`: the service summary.
+
+**Acceptance.**
+
+- Against the fakes, offline: 202 for the operator's and a person's token on an Apple, a
+  YouTube and a direct link; 401 without a valid token; 422 with the pinned text for each
+  synchronous refusal and for an unknown field; the job runs to `succeeded` with no mail and no
+  push, and its transcript reads back with `GET /v1/jobs/{id}/transcript` in every format.
+- Each failure class ends the job with its pinned text, and an unexpected exception with the
+  generic one; no exception or server text appears in `error`.
+- Another person's token gets 404 for the job, its transcript and its DELETE; dedupe returns
+  the same job for the same person, URL (in both YouTube spellings) and options, and a new job
+  for another person or other options.
+- `title` and `source` are right for each source and `null` on upload, call and summary jobs.
+- The mail path's behaviour is unchanged apart from the reworded texts.
+- The marked-values test shows no token, prompt, title or transcript text in any log, and a
+  direct URL only as its host.
+- `whoami` answers 1.5; the contract text, pin and examples are updated together.
+- `make check` passes. A real YouTube and podcast link transcribed on the Spark is the
+  operator's check, stated and not claimed.
 
 ## Backlog
 
