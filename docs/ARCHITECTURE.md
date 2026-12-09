@@ -350,7 +350,10 @@ src/earmark/
   recipients.py        normalize_address, mask_address, RecipientPolicy, RecipientRefused;
                        standard library only (step 24)
   sources.py           parse_source_url (Apple link, YouTube link or direct URL), display_url, upload_extension,
-                       clean_upload_name, audio_title, sha256_file, audio_episode (step 24)
+                       clean_upload_name, audio_title, sha256_file, audio_episode (step 24);
+                       clean_title, url_file_title, content_episode, link_subject (step 43)
+  link_jobs.py         the closed set of a link job's error texts, LINK_JOB_TEXTS, and
+                       link_failure_text, link_error_view; light imports (step 43)
   transcripts.py       a job's cached transcript as the note, the text or the JSON view:
                        read_transcript_file, TranscriptFile, TranscriptView,
                        TranscriptUnavailable, episode_for_job; reads the cache only (the
@@ -805,6 +808,27 @@ Step 05; exact signatures in `docs/steps/05-worker.md`.
   5. `finish` releases the staged upload. `Pipeline.notify` returns at once for a `none` job,
      so no path (success, failure, skip, a stale lease) pushes anything, and nothing composes
      or sends mail.
+- **Link jobs** (step 43; delivery-free, `kind = ingest`, a source other than `upload`) take
+  `Pipeline._link_work`:
+  1. stage `resolve`: Apple, `resolver.resolve(job.url)`; YouTube, `youtube.resolve(video_id)`;
+     a direct URL, nothing. The cleaned title (the episode's, the video's, or the last path
+     segment of a direct URL) is written with `set_link_title`, so a later failure still shows
+     it. A person's job uses `Backends.link_resolver` and `link_fetcher` when they exist.
+  2. stage `fetch`: the old download is cleared, then `fetcher.download(audio_url,
+     destination)` (the enclosure for Apple, the URL itself when direct) or
+     `youtube.download(video_id, destination)`. `fetcher.fetch` and the shared `episodes/` cache
+     are never used, so nothing of a link job is observable by another person.
+  3. The download is hashed; `set_link_content` records the hash and `content_episode(hash)`'s
+     key. The transcript is `transcriber.cached(episode, options)`, else stage `transcribe`
+     and `transcribe`, in the per-owner `transcripts/<decode_key>/` cache, as an upload's is.
+     A link sent again after the dedupe window downloads again and usually finds its transcript.
+  4. The job is `complete`d with `JobResult(duration_s, language)`; nothing is composed, sent or
+     pushed. `staging.release` clears the download for every non-upload job.
+  A link job's `error` is never the exception's text: `_finish` calls
+  `link_jobs.link_failure_text`, which returns only members of the closed list `LINK_JOB_TEXTS`
+  (a text per `link_failure` code, the two Apple skip reasons, yt-dlp's `REFUSALS`, and one
+  generic text). Retry intent and delays are unchanged. The existing log lines keep the detailed
+  message, which names hosts and never a URL path.
 - **Summary jobs** (`kind = summary`, step 37) take their own path:
   1. stage `summarize`; no summarizer configured is permanent;
   2. the staged input must exist and match `content_sha256` (permanent otherwise), and parse
@@ -910,6 +934,16 @@ Step 06; exact signatures in `docs/steps/06-fetch.md`.
   `download`) are transient. A size cap, a refused scheme or address, an invalid URL or
   redirect, more than 20 redirects, and a textual content type on a download are
   permanent. Messages name the host, never the URL path or query.
+- **`link_failure`** (step 43). `EarmarkError` carries an optional `link_failure` code (a
+  `LinkFailure` literal in `errors.py`), set at each raise site and never read by the mail path
+  or `describe_error`. `PermanentFetchError` and `TransientFetchError` default it to
+  `http_error` when they carry a status, else `refused` or `unreachable`; `BlockedAddressError`
+  is `blocked`; a download over its cap (the audio's `limit_name` set) is `too_large`, a
+  document over its cap `apple_unreadable`; a textual content type on a download is
+  `not_audio`. The resolver, feed, lookup and page errors, yt-dlp's non-refusal errors, and the
+  transcribers' `UnusableAudioError` and `NoSpeechError` carry the rest. The code exists so the
+  runner can choose a link job's error text without importing `earmark.fetch` or the resolver
+  (`tests/test_factory.py` keeps those out of the worker's import path).
 - **`http` AudioFetcher.** `audio.HttpAudioFetcher` returns `find_audio(key)` without a
   request when it exists; otherwise it removes `.part` files older than 2 h, downloads
   `episode.audio_url` with `MAX_AUDIO_MB`, and names the file `audio.<ext>`: the
@@ -1588,6 +1622,9 @@ they cannot be guessed or enumerated through `GET /jobs/{id}`.
     "sha256:<hex>", initial_prompt, language])`, which can never equal a mail key, with the
     same lookup: the same bytes and options while queued or running, or done within the window,
     return that job.
+  - **Link jobs** (step 43) use `sha256(json ["link", source, canonical url, initial_prompt,
+    language])` (plus the owner element for a person), so the two YouTube spellings of one video
+    are one key, and the key never equals another kind's.
   - **Summary jobs** (step 37) use `sha256(json ["summary", "sha256:<hex of the input file>"])`,
     a two-element list, with the same lookup.
   - **Call jobs** (step 39) use `sha256(json ["call", "sha256:<near hex>", "sha256:<far hex>",
@@ -1598,6 +1635,13 @@ they cannot be guessed or enumerated through `GET /jobs/{id}`.
     list; the operator's keys are unchanged. Identical requests from two people are two jobs,
     and the partial unique index keeps working because the keys differ. A mail job is always
     the operator's.
+- **Link jobs** (step 43). A link job is `kind = 'ingest'`, `delivery = 'none'`, a source of
+  `apple_podcasts`, `youtube` or `url`, and its `url`; `Job.is_link()` names that shape. Two
+  fenced writes serve it: `set_link_title(claim, title)` (the cleaned title, set at the resolve
+  stage) and `set_link_content(claim, content_sha256, episode_key)` (the hash of what the
+  worker downloaded, overwritten on a retry, which is what makes its transcript key). Purge,
+  and the failing of a revoked token's queued jobs, also clear `url` and `title`, so the row no
+  longer says what was transcribed.
 - **Purge** (step 36). `mark_purged(job_id)` takes a finished delivery-free job and, in one
   `BEGIN IMMEDIATE`, sets `purged_at`, clears `initial_prompt` and replaces `dedupe_key` with
   `purged:<id>` on it and on every other finished delivery-free job with the same dedupe key
@@ -1802,7 +1846,8 @@ middleware sets the label in `scope["state"]` (`TOKEN_LABEL_STATE`, read by `who
 | `POST /v1/summaries` | Step 37. JSON `{transcript, instructions}` only; 202 `{job_id, status}` with `Location`. 401; 413 a body over 12 × the caps; 415 not JSON; 422 any other field, a missing or blank field, instructions over 20 000 characters, a transcript over `EARMARK_LLM_MAX_TRANSCRIPT_CHARS`; 503 when `EARMARK_LLM_BACKEND` is `none`. |
 | `GET /v1/jobs/{id}/summary` | Step 37. `{job_id, model, text, warnings}`. 404; 409 not yet, failed, or a transcription or call job; 410 purged or gone; 500 unreadable. The transcript route answers 409 for a summary job. |
 | `POST /v1/calls` | Step 39, `contract/api-v1.md` §13 to §15. `multipart/form-data` only: the files `near` and `far`, each exactly once and each at most `EARMARK_MAX_UPLOAD_MB`, plus the optional text fields `initial_prompt`, `language` and `harmonize` (`true`/`false`, default `true`). 202 `{job_id, status}` with `Location`. 401, 413, 415 (not multipart, or a file that is not audio), 422 (any other field, a missing or repeated file, an empty file, a bad value). The transcript route serves a call's merged transcript with `channel`, `channels` and `harmonize`. |
-| `GET /v1/whoami` | Step 39. `{label, api_version}`: the token's label (`operator` for `EARMARK_API_TOKEN`, a person's label since step 40) and `"1.4"` (step 42). Creates nothing and touches no job. 401 for a bad or revoked token. |
+| `POST /v1/links` | Step 43, `contract/api-v1.md` section 19. JSON only (`{url, initial_prompt?, language?}`, at most 64 KiB): 415 for another content type, 413, 422 for an empty or bad body, an unknown field, or a link `parse_source_url` refuses (the `MESSAGES` text). The operator's or a person's token. 202 `{job_id, status}` with `Location`. The handler makes no outbound request: it classifies the link and enqueues a delivery-free link job; the worker resolves and downloads. |
+| `GET /v1/whoami` | Step 39. `{label, api_version}`: the token's label (`operator` for `EARMARK_API_TOKEN`, a person's label since step 40) and `"1.5"` (step 43). Creates nothing and touches no job. 401 for a bad or revoked token. |
 | `POST /v1/summaries/warm` | Step 42, `contract/api-v1.md` section 18. The body is never read. 202 `{state}` (`loading` or `always_loaded`) with `Cache-Control: no-store`; 401; 503 when `EARMARK_LLM_BACKEND` is `none`. Creates no job, row or file; the load request to the model server follows the answer. |
 | `GET`, `HEAD /healthz` | Liveness, no auth, `{"status": "ok"}`. |
 
@@ -1912,6 +1957,11 @@ client-facing text is `contract/api-v1.md`, pinned by hash).
   route answers 409 for the other kinds, naming the right route, and the unversioned
   transcript route answers 409 for a summary. `JobView` carries the internal `kind`
   (`ingest`, `summary`, `call`).
+- **Links** (step 43). `POST /v1/links` makes a link job, which `V1JobView` shows as `kind:
+  "transcription"` with `source` (`apple_podcasts`, `youtube` or `url`) and `title`; its
+  transcript has exactly a transcription's shape, so its 409, 410 and 500 answers and its
+  DELETE are a transcription's. A different `kind` value would be an additive change later.
+  Internally the kind is still `ingest`, so no table was rebuilt.
 - **Calls** (step 39; exact rules in `docs/steps/39-v1-calls.md`). `api.upload.receive_files`
   reads both files with the step 24 reader's rules (pending data carries its writer, because
   one chunk can end `near` and start `far`; the body limit is twice the file cap plus 128
@@ -1949,7 +1999,9 @@ client-facing text is `contract/api-v1.md`, pinned by hash).
   name is used for the audio check only. Dedupe as in "Jobs".
 - **`V1JobView`**: `job_id`, `status`, `stage`, `error` (scrubbed), `created_at`,
   `updated_at`, `language` (requested until done, then the transcript's), `duration_s` (once
-  done) and `purged_at`. Nothing else: no file name, no prompt, no paths, no episode key.
+  done), `purged_at`, and (step 43) `source` and `title`, both `null` except on a link job
+  (a link job's `error` is one of the fixed texts of `link_jobs`, others' as before). Nothing
+  else: no file name, no prompt, no paths, no episode key, no link.
 - **The transcript** (`v1_jobs.read_v1_transcript`): `json` is `{job_id, language,
   duration_s, segments: [{start, end, text}], warnings}`, indented by 2 with a final newline;
   `text` is `transcript.txt`. Both UTF-8 with `Cache-Control: no-store`. It reads the job row
@@ -2203,6 +2255,19 @@ and handles text they wrote.
   gets http(s) only, no credentials (also refused at the API), the private-address guard
   on every connection and redirect, the `MAX_AUDIO_MB` cap, and the textual-type refusal.
   The handler makes no outbound request.
+- **Requests: links on `/v1`** (step 43). `POST /v1/links` takes the operator's or a person's
+  token and is the first route on which a person's token makes the server fetch a URL of the
+  person's choosing. It goes through the same `parse_source_url`, the same guarded fetch for
+  Apple, a direct URL and enclosures, and yt-dlp for YouTube, so every rule above applies. A
+  person's link job is always built with the private-address guard on, even when
+  `EARMARK_ALLOW_PRIVATE_FETCH=true` (`Backends.link_resolver` and `link_fetcher`, built from a
+  copy of the settings with the flag off); the operator's own link jobs follow the setting, as
+  the mail path does, and the worker says so once at startup. The handler makes no outbound
+  request, and logs name the canonical Apple URL, `YouTube video <id>` or `audio URL on
+  <host>`, never a direct URL's path or query, a title, or the prompt. The title is untrusted
+  text (cleaned to one line of 200 characters) shown to its client only; DELETE and a
+  revocation clear the link and title from the row. A link job's `error` is a fixed text, never
+  the text of an exception or a server.
 - **Requests: uploads.**
   - Auth comes first. Uploads are authenticated before the body is read: the middleware
     answers 401 without calling `receive`.

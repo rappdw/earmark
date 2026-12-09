@@ -13,7 +13,7 @@ from html.parser import HTMLParser
 from typing import Final
 from urllib.parse import parse_qs, urlsplit
 
-from earmark.errors import PermanentError
+from earmark.errors import LinkFailure, PermanentError
 from earmark.resolve.itunes import (
     AppleEpisode,
     http_audio_url,
@@ -38,6 +38,8 @@ _ISO_DURATION = re.compile(
 
 
 class WrongShowError(PermanentError):
+    link_failure: LinkFailure | None = "not_found"
+
     def __init__(self, episode_id: str, show_id: str, page_show_id: str) -> None:
         super().__init__(
             f"Apple lists episode {episode_id} under show {page_show_id}, not {show_id}. "

@@ -362,7 +362,7 @@ def test_summary_works_after_a_failed_warm(tmp_path: Path) -> None:
 
 def test_whoami_is_1_4(tmp_path: Path) -> None:
     with summary_env(tmp_path) as v1:
-        assert v1.client.get("/v1/whoami").json() == {"label": "operator", "api_version": "1.4"}
+        assert v1.client.get("/v1/whoami").json() == {"label": "operator", "api_version": "1.5"}
 
 
 def test_warm_other_methods_405(tmp_path: Path) -> None:

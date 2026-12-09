@@ -1,9 +1,10 @@
 """Response models for the HTTP API."""
 
-from typing import Final, Literal
+from typing import Final, Literal, cast
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
+from earmark.link_jobs import link_error_view
 from earmark.log import scrub_urls
 from earmark.models import (
     DeliveryState,
@@ -13,6 +14,7 @@ from earmark.models import (
     JobKind,
     JobResult,
     JobStatus,
+    LinkSource,
     Source,
     Stage,
     V1Kind,
@@ -115,21 +117,27 @@ class V1JobView(ApiModel):
     language: str | None
     duration_s: float | None
     purged_at: AwareDatetime | None
+    source: LinkSource | None  # a link job's source; null for an upload, a call, a summary
+    title: str | None  # a link job's cleaned title; null otherwise
 
 
 def v1_job_view(job: Job) -> V1JobView:
     result = job.result
+    link = job.is_link()
+    error = None if job.error is None else scrub_urls(job.error)
     return V1JobView(
         job_id=job.id,
         kind=v1_kind(job),
         status=job.status,
         stage=job.stage,
-        error=None if job.error is None else scrub_urls(job.error),
+        error=link_error_view(job.error) if link else error,
         created_at=job.created_at,
         updated_at=job.updated_at,
         language=result.language if result is not None else job.language,
         duration_s=None if result is None else result.duration_s,
         purged_at=job.purged_at,
+        source=cast("LinkSource", job.source) if link else None,  # is_link: a LinkSource
+        title=job.title if link else None,
     )
 
 

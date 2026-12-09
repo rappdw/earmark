@@ -154,3 +154,6 @@ class Backends:
     notifier: Notifier | None  # None when EARMARK_NOTIFY_BACKEND=none
     summarizer: Summarizer | None = None  # None when EARMARK_LLM_BACKEND=none
     meter: LevelMeter | None = None  # None: call jobs fail permanently (METER_MISSING)
+    # Set only when EARMARK_ALLOW_PRIVATE_FETCH is on: the guarded pair a person's link job uses.
+    link_resolver: Resolver | None = None
+    link_fetcher: AudioFetcher | None = None

@@ -817,3 +817,60 @@ def test_published_date_only_flag() -> None:
     assert full.published_date_only is False
     assert full.feed_guid == "feed-guid"  # stripped by valid_guid
     assert full.guid == "apple-guid"
+
+
+# -- step 43: the codes a link job's error is chosen by --------------------------------------------
+
+
+def _code_of(call: Callable[[], object]) -> str | None:
+    with pytest.raises((PermanentError, TransientError)) as info:
+        call()
+    return info.value.link_failure
+
+
+def test_link_failure_codes() -> None:
+    unknown = default_server()
+    assert _code_of(lambda: resolver_for(unknown).resolve(UNKNOWN)) == "not_found"
+
+    gone = default_server()
+    gone.pages["1000655720058"] = Reply(404, b"gone")
+    assert _code_of(lambda: resolver_for(gone).resolve(PM_OLD)) == "not_found"
+
+    bad = default_server()
+    bad.lookups["1200361736"] = Reply(400, b"{}")
+    gb = canonical_episode_url("gb", "1200361736", DAILY_EPISODE)
+    assert _code_of(lambda: resolver_for(bad).resolve(gb)) == "not_found"
+
+    refused = default_server()
+    refused.lookups["1200361736"] = Reply(403, b"{}")
+    assert _code_of(lambda: resolver_for(refused).resolve(DAILY)) == "http_error"
+
+    server_error = default_server()
+    server_error.lookups["1200361736"] = Reply(500, b"{}")
+    assert _code_of(lambda: resolver_for(server_error).resolve(DAILY)) == "http_error"
+
+    unreadable = default_server()
+    unreadable.lookups["1200361736"] = lookup_reply(b"<html>")
+    assert _code_of(lambda: resolver_for(unreadable).resolve(DAILY)) == "apple_unreadable"
+
+    bad_feed = default_server()
+    bad_feed.feeds[DAILY_FEED] = feed_reply(b"not xml at all")
+    assert _code_of(lambda: resolver_for(bad_feed).resolve(DAILY)) == "apple_unreadable"
+
+    no_feed = default_server()
+    with pytest.raises(SkipEpisode) as skipped:
+        resolver_for(no_feed).resolve(NO_FEED)
+    assert skipped.value.reason == NO_FEED_REASON
+    assert skipped.value.link_failure is None  # a skip is chosen by its text
+
+    not_in_feed = default_server()
+    _serve_daily_lookup(not_in_feed, episodeUrl=None)
+    not_in_feed.feeds[DAILY_FEED] = _feed_without_item("feed_daily.xml", DAILY_GUID)
+    assert _code_of(lambda: resolver_for(not_in_feed).resolve(DAILY)) == "not_found"
+
+
+def test_reasons_moved() -> None:
+    from earmark.resolve import apple
+
+    assert NO_FEED_REASON is apple.NO_FEED_REASON
+    assert NO_AUDIO_REASON is apple.NO_AUDIO_REASON

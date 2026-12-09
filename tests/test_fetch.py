@@ -1003,3 +1003,108 @@ def test_live_guard_refuses_intercepted_dns() -> None:
         pytest.skip("DNS is not intercepted here")
     with GuardedFetcher() as fetcher, pytest.raises(BlockedAddressError):
         fetcher.get(LOOKUP, params={"id": "1200361736"}, max_bytes=MIB, purpose="lookup")
+
+
+# -- step 43: every raise site carries the code a link job's error is chosen by ----------------
+
+
+def _code_of(call: Callable[[], object]) -> str | None:
+    with pytest.raises((PermanentFetchError, TransientFetchError)) as info:
+        call()
+    return info.value.link_failure
+
+
+def test_link_failure_codes(tmp_path: Path) -> None:
+    def status_of(status: int, *, download: bool = True) -> str | None:
+        with mock_fetcher(lambda r: httpx2.Response(status)) as fetcher:
+            if download:
+                return _code_of(
+                    lambda: fetcher.download("https://a.example/x", _dest(tmp_path), max_bytes=MIB)
+                )
+            return _code_of(lambda: fetcher.get("https://a.example/x", max_bytes=MIB))
+
+    def too_large(limit_name: str | None) -> str | None:
+        stream = ChunkStream([b"x" * 11])
+        with mock_fetcher(lambda r: _stream_response(stream, 11)) as fetcher:
+            return _code_of(
+                lambda: fetcher.download(
+                    "https://a.example/x.mp3", _dest(tmp_path), max_bytes=10, limit_name=limit_name
+                )
+            )
+
+    def of_get(url: str, **kwargs: Any) -> str | None:
+        fetcher, _, _ = _guard_env(**kwargs)
+        with fetcher:
+            return _code_of(lambda: fetcher.get(url, max_bytes=MIB))
+
+    def blocked_literal() -> str | None:
+        return of_get("http://127.0.0.1/", table={})
+
+    def private_name() -> str | None:
+        return of_get("http://internal.example/x", table={"internal.example": ["10.0.0.5"]})
+
+    def refused_scheme() -> str | None:
+        with mock_fetcher(lambda r: _ok()) as fetcher:
+            return _code_of(lambda: fetcher.get("ftp://a.example/x", max_bytes=MIB))
+
+    def credentials() -> str | None:
+        with mock_fetcher(lambda r: _ok()) as fetcher:
+            return _code_of(lambda: fetcher.get("https://u:p@a.example/x", max_bytes=MIB))
+
+    def redirect_to_ftp() -> str | None:
+        with mock_fetcher(lambda r: _redirect("ftp://x.example/c")) as fetcher:
+            return _code_of(lambda: fetcher.get("https://a.example/x", max_bytes=MIB))
+
+    def too_many_redirects() -> str | None:
+        with mock_fetcher(_chain(MAX_REDIRECTS + 1)) as fetcher:
+            return _code_of(lambda: fetcher.get("https://h0.example/hop0", max_bytes=MIB))
+
+    def textual() -> str | None:
+        with mock_fetcher(lambda r: _ok(b"<html>", "text/html")) as fetcher:
+            return _code_of(
+                lambda: fetcher.download("https://a.example/x.mp3", _dest(tmp_path), max_bytes=MIB)
+            )
+
+    def empty() -> str | None:
+        with mock_fetcher(lambda r: _ok(b"")) as fetcher:
+            return _code_of(
+                lambda: fetcher.download("https://a.example/x.mp3", _dest(tmp_path), max_bytes=MIB)
+            )
+
+    def connect_failure() -> str | None:
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            raise httpx2.ConnectError("refused")
+
+        with mock_fetcher(handler) as fetcher:
+            return _code_of(lambda: fetcher.get("https://a.example/x", max_bytes=MIB))
+
+    assert of_get("http://nope.example/", table={}) == "unreachable"  # no DNS answer
+    assert connect_failure() == "unreachable"
+    assert empty() == "unreachable"
+    assert blocked_literal() == "blocked"
+    assert private_name() == "blocked"
+    assert refused_scheme() == "refused"
+    assert credentials() == "refused"
+    assert redirect_to_ftp() == "refused"
+    assert too_many_redirects() == "refused"
+    assert status_of(404) == "http_error"
+    assert status_of(503) == "http_error"
+    assert status_of(204) == "http_error"
+    assert textual() == "not_audio"
+    assert too_large("EARMARK_MAX_AUDIO_MB") == "too_large"
+    assert too_large(None) == "apple_unreadable"  # a document over its cap, not the audio
+    stream = ChunkStream([b"x" * 11])
+    with mock_fetcher(lambda r: _stream_response(stream, 11)) as fetcher:
+        assert _code_of(lambda: fetcher.get("https://a.example/x", max_bytes=10)) == (
+            "apple_unreadable"
+        )
+
+
+def test_link_failure_default_and_override() -> None:
+    assert PermanentFetchError("x").link_failure == "refused"
+    assert PermanentFetchError("x", status=404).link_failure == "http_error"
+    assert PermanentFetchError("x", link_failure="not_audio").link_failure == "not_audio"
+    assert TransientFetchError("x").link_failure == "unreachable"
+    assert TransientFetchError("x", status=503).link_failure == "http_error"
+    assert BlockedAddressError("x", host="h").link_failure == "blocked"
+    assert PermanentError("x").link_failure is None

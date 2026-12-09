@@ -27,6 +27,7 @@ from earmark.models import (
     Job,
     JobKind,
     JobResult,
+    LinkFields,
     Model,
     RequestFields,
     Segment,
@@ -173,6 +174,7 @@ CASES: list[Model] = [
         no_speech=True,
     ),
     CallFields(),
+    LinkFields(url="https://youtu.be/k3Jx9Qp2LmA", language="en"),
     CallFields(initial_prompt="Alice", language="en", harmonize=False),
     DecodeOptions(),
     DecodeOptions(initial_prompt="Alice", language="en"),
@@ -500,6 +502,7 @@ def test_request_timestamp_out_of_range() -> None:
 
 def test_request_error_types_registry() -> None:
     assert sorted(REQUEST_ERROR_TYPES) == [
+        "field_not_string",
         "harmonize_invalid",
         "initial_prompt_too_long",
         "instructions_empty",
@@ -726,7 +729,6 @@ def test_job_delivery_rules() -> None:
         {"title": "t"},
         {"upload_name": "a.flac"},
         {"delivery_state": "sending", "message_id": "<m@example.org>"},
-        {"source": "url", "upload_file": None, "content_sha256": None, "url": "https://a.test/x"},
     ):
         with pytest.raises(ValidationError):
             _v1_job(**bad)
@@ -908,3 +910,69 @@ def test_job_owner_rules() -> None:
         make_job().model_validate({**job.model_dump(), "owner": "a" * 32})
     with pytest.raises(ValidationError):
         make_job().model_validate({**job.model_dump(), "owner": "nobody"})
+
+
+def _link_job(**extra: Any) -> Job:
+    return _v1_job(
+        **{
+            "source": "url",
+            "url": "https://media.example.org/talk-42.mp3",
+            "upload_file": None,
+            "content_sha256": None,
+            **extra,
+        }
+    )
+
+
+def test_link_job_shape() -> None:
+    job = _link_job()
+    assert job.is_link()
+    assert job.decode_options() == DecodeOptions()
+    assert job.transcript_keys() == ()  # nothing downloaded yet
+    assert _link_job(content_sha256=SHA, title="Talk 42").transcript_keys() != ()
+    assert not _v1_job().is_link()  # an upload
+    assert not _audio_job("url").is_link()  # a mail job
+    for source in ("apple_podcasts", "youtube"):
+        assert _link_job(source=source).is_link()
+    for bad in (
+        {"to": TO},
+        {"instructions": "x"},
+        {"upload_file": "4" * 32 + ".flac"},
+        {"upload_name": "a.flac"},
+        {"kind": "call"},
+        {"kind": "summary"},
+        {"url": None},
+    ):
+        with pytest.raises(ValidationError):
+            _link_job(**bad)
+    purged = _link_job(url=None, title=None, purged_at=T0, status="done")
+    assert purged.is_link()
+    assert purged.url is None
+    with pytest.raises(ValidationError):
+        _link_job(url=None, status="done")  # not purged: it needs its url
+
+
+def test_link_fields_rules() -> None:
+    fields = LinkFields.model_validate_json(b'{"url": " https://youtu.be/x ", "language": " EN "}')
+    assert (fields.url, fields.language, fields.initial_prompt) == (
+        "https://youtu.be/x",
+        "en",
+        None,
+    )
+    assert (
+        LinkFields.model_validate_json(b'{"url": "x", "initial_prompt": null}').initial_prompt
+        is None
+    )
+    for body, message in (
+        (b'{"url": 5}', "url must be a string"),
+        (b'{"url": null}', "url must be a string"),
+        (b'{"url": "x", "language": 3}', "language must be a string"),
+        (b'{"url": "x", "initial_prompt": []}', "initial_prompt must be a string"),
+        (b'{"url": " "}', "url must not be empty"),
+        (b'{"url": "' + b"a" * 2049 + b'"}', "url is too long (at most 2048 characters)"),
+    ):
+        with pytest.raises(ValidationError) as info:
+            LinkFields.model_validate_json(body)
+        assert message in str(info.value)
+    with pytest.raises(ValidationError):
+        LinkFields.model_validate_json(b'{"url": "x", "to": "a@b"}')

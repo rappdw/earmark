@@ -28,7 +28,7 @@ import httpx2
 from earmark import __version__
 from earmark.artifacts import atomic_writer
 from earmark.config import Settings
-from earmark.errors import PermanentError, TransientError
+from earmark.errors import LinkFailure, PermanentError, TransientError
 from earmark.models import Clock, utc_now
 
 logger = logging.getLogger(__name__)
@@ -110,8 +110,17 @@ def _shorten(host: str | None, limit: int = 100) -> str | None:
 
 
 class PermanentFetchError(PermanentError):
-    def __init__(self, message: str, *, host: str | None = None, status: int | None = None) -> None:
-        super().__init__(message)
+    def __init__(
+        self,
+        message: str,
+        *,
+        host: str | None = None,
+        status: int | None = None,
+        link_failure: LinkFailure | None = None,
+    ) -> None:
+        if link_failure is None:
+            link_failure = "http_error" if status is not None else "refused"
+        super().__init__(message, link_failure=link_failure)
         self.host = _shorten(host)
         self.status = status
 
@@ -124,14 +133,20 @@ class TransientFetchError(TransientError):
         host: str | None = None,
         status: int | None = None,
         retry_after_s: float | None = None,
+        link_failure: LinkFailure | None = None,
     ) -> None:
-        super().__init__(message, retry_after_s=retry_after_s)
+        if link_failure is None:
+            link_failure = "http_error" if status is not None else "unreachable"
+        super().__init__(message, retry_after_s=retry_after_s, link_failure=link_failure)
         self.host = _shorten(host)
         self.status = status
 
 
 class BlockedAddressError(PermanentFetchError):
     """The host is, or resolves to, an address the policy refuses."""
+
+    def __init__(self, message: str, *, host: str | None = None) -> None:
+        super().__init__(message, host=host, link_failure="blocked")
 
 
 # -- address policy and resolver ------------------------------------------------------------
@@ -570,7 +585,8 @@ class GuardedFetcher:
     def _too_large(purpose: str, max_bytes: int, limit_name: str | None) -> PermanentFetchError:
         hint = f" ({limit_name})" if limit_name else ""
         return PermanentFetchError(
-            f"{purpose} is larger than the {limit_text(max_bytes)} limit{hint}"
+            f"{purpose} is larger than the {limit_text(max_bytes)} limit{hint}",
+            link_failure="too_large" if limit_name else "apple_unreadable",
         )
 
     # -- public API --------------------------------------------------------------------------
@@ -641,6 +657,7 @@ class GuardedFetcher:
                 raise PermanentFetchError(
                     f"{purpose} URL on {_shorten(host)} returned {content_type}, not audio",
                     host=host,
+                    link_failure="not_audio",
                 )
             length = _content_length(response)
             if length is not None and length > max_bytes:

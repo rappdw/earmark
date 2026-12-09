@@ -695,6 +695,8 @@ def test_summary_view_shape(tmp_path: Path) -> None:
             "language",
             "duration_s",
             "purged_at",
+            "source",
+            "title",
         ]
 
 

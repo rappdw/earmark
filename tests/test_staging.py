@@ -284,3 +284,24 @@ def test_stage_document_removes_the_partial_file_on_failure(
 def test_stage_document_rejects_a_bad_extension(staging: Staging) -> None:
     with pytest.raises(ValueError, match="extension"):
         staging.stage_document(b"x", "../json")
+
+
+def test_release_clears_download_for_every_link_source(tmp_path: Path) -> None:
+    from earmark.jobs import NewJob
+
+    env = make_env(tmp_path)
+    staging = env.staging
+    other = staging.downloads_dir / f"{'9' * 32}.mp3"
+    for source, url in (
+        ("apple_podcasts", "https://podcasts.apple.com/us/podcast/id1?i=2"),
+        ("youtube", "https://www.youtube.com/watch?v=k3Jx9Qp2LmA"),
+        ("url", "https://media.example.org/talk-42.mp3"),
+    ):
+        job = env.jobs.enqueue(
+            NewJob(source=source, to=None, url=url, delivery="none")  # type: ignore[arg-type]
+        ).job
+        staging.download_destination(job.id)("mp3").write_bytes(b"download")
+        (staging.downloads_dir / f".{job.id}.mp3.part").write_bytes(b"partial")
+        other.write_bytes(b"someone else's")
+        staging.release(job)
+        assert [p.name for p in staging.downloads_dir.iterdir()] == [other.name], source

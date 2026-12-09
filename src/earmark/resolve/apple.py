@@ -24,8 +24,11 @@ UrlProblem = Literal[
 
 MESSAGES: Final[Mapping[UrlProblem, str]] = MappingProxyType(
     {
-        "malformed": "That is not a valid link. Share an episode from Apple Podcasts.",
-        "unsupported_host": "Only Apple Podcasts episode links are supported.",
+        "malformed": (
+            "That is not a valid link. Share a podcast episode, a YouTube video "
+            "or a link to an audio file."
+        ),
+        "unsupported_host": "This is not an Apple Podcasts episode link.",
         "show_link": "This links to a whole show. Share a single episode instead.",
         "not_episode": "This Apple link is not a podcast episode.",
         "credentials": "Links with a user name or password are not supported.",
@@ -35,6 +38,15 @@ MESSAGES: Final[Mapping[UrlProblem, str]] = MappingProxyType(
         ),
         "youtube_bad_id": "This YouTube link has no valid video id.",
     }
+)
+
+NO_FEED_REASON: Final = (
+    "This show has no public RSS feed. It may be for subscribers only "
+    "or exclusive to Apple Podcasts."
+)
+NO_AUDIO_REASON: Final = (
+    "This episode has no public audio in the show's feed. It may be for subscribers "
+    "only or exclusive to Apple Podcasts."
 )
 
 _ID_PATH_RE: Final = re.compile(r"id(\d+)", re.IGNORECASE)

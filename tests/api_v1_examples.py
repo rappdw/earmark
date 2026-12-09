@@ -13,10 +13,18 @@ from typing import Any, Final
 
 import pytest
 
-from earmark.fakes import FakeSummarizer, FakeTranscriber, make_fake_backends
+from earmark.fakes import (
+    FakeBackends,
+    FakeSummarizer,
+    FakeTranscriber,
+    FakeYoutubeSource,
+    make_fake_backends,
+)
+from earmark.fetch import PermanentFetchError
 from earmark.models import Segment
 from earmark.pipeline.stages import Backends
 from earmark.tokens import TokenStore
+from earmark.youtube.links import youtube_episode
 from tests.calls_env import CallEnv, key
 from tests.multipart_helpers import audio
 from tests.pipeline_env import BlockingTranscriber, PipelineEnv
@@ -43,6 +51,10 @@ EXAMPLE_NAMES = (
     "whoami-person",
     "forbidden",
     "summary-warm",
+    "link-accepted",
+    "link-job-queued",
+    "link-job-done",
+    "link-job-failed",
 )
 START = datetime(2026, 11, 28, 9, 0, tzinfo=UTC)
 JOB_ID = "3f9c2a7e5b1d4c8e9a6f0b2d4e6a8c01"
@@ -60,6 +72,10 @@ CALL_FAR_SEGMENTS = (
     Segment(start=4.2, end=8.5, text="So the migration lands on Friday."),
     Segment(start=8.6, end=12.0, text="Great, see you then."),
 )
+LINK_JOB_ID = "9e2d4f6a8b0c1d3e5f7a9b1c3d5e7f90"
+FAILED_LINK_JOB_ID = "1a3c5e7f9b2d4f6a8c0e1b3d5f7a9c2e"
+LINK_START = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
+LINK_VIDEO_ID = "k3Jx9Qp2LmA"
 SUMMARY_TEXT = "## Decisions\n\n- Ship the roadmap in March.\n"
 SEGMENTS = (
     Segment(start=0.0, end=4.2, text="Good morning, everyone."),
@@ -83,6 +99,18 @@ def build_examples(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
 
     out: dict[str, str] = {}
     fakes = make_fake_backends(tmp_path / "data")
+    fakes.youtube = FakeYoutubeSource(
+        episodes={
+            LINK_VIDEO_ID: youtube_episode(
+                LINK_VIDEO_ID,
+                title="The roadmap, explained",
+                channel="Example Channel",
+                published_at=None,
+                published_date_only=False,
+                duration_s=None,
+            )
+        }
+    )
     fakes.transcriber = FakeTranscriber(
         fakes.artifacts,
         segments=SEGMENTS,  # every audio but the call's two channels
@@ -109,6 +137,7 @@ def build_examples(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         out["deleted"] = deleted.text
         _summary_examples(v1, monkeypatch, out)
         _call_examples(CallEnv(v1.env, v1.client, v1.data_dir), monkeypatch, out)
+        _link_examples(v1, fakes, monkeypatch, out)
     assert set(out) == set(EXAMPLE_NAMES)
     return out
 
@@ -155,6 +184,30 @@ def _call_examples(v1: CallEnv, monkeypatch: pytest.MonkeyPatch, out: dict[str, 
     warm = v1.client.post("/v1/summaries/warm")
     assert warm.status_code == 202
     out["summary-warm"] = warm.text
+
+
+def _link_examples(
+    v1: SummaryEnv, fakes: FakeBackends, monkeypatch: pytest.MonkeyPatch, out: dict[str, str]
+) -> None:
+    monkeypatch.setattr("earmark.jobs.uuid.uuid4", lambda: uuid.UUID(LINK_JOB_ID))
+    v1.clock.now = LINK_START
+    accepted = v1.post_link(f"https://youtu.be/{LINK_VIDEO_ID}")
+    assert accepted.status_code == 202
+    out["link-accepted"] = accepted.text
+    out["link-job-queued"] = v1.client.get(f"/v1/jobs/{LINK_JOB_ID}").text
+    v1.clock.advance(5)
+    assert v1.run().status == "done"
+    out["link-job-done"] = v1.client.get(f"/v1/jobs/{LINK_JOB_ID}").text
+    monkeypatch.setattr("earmark.jobs.uuid.uuid4", lambda: uuid.UUID(FAILED_LINK_JOB_ID))
+    assert v1.post_link("https://media.example.org/episodes/talk-42.mp3").status_code == 202
+    fakes.fetcher.fail_next(
+        PermanentFetchError(
+            "audio is larger than the 1 GiB limit (EARMARK_MAX_AUDIO_MB)", link_failure="too_large"
+        )
+    )
+    v1.clock.advance(5)
+    assert v1.run().status == "failed"
+    out["link-job-failed"] = v1.client.get(f"/v1/jobs/{FAILED_LINK_JOB_ID}").text
 
 
 # The seven bodies of contract/api-v1.md as step 36 shipped it (version 1.0), frozen: JSON
@@ -345,6 +398,10 @@ STEP39_EXAMPLES: Final[dict[str, Any]] = {
     ),
     "whoami": {"label": "operator", "api_version": "1.2"},
 }
+
+
+# The body that step 42 (version 1.4) added, frozen as it shipped it.
+STEP42_EXAMPLES: Final[dict[str, Any]] = {"summary-warm": {"state": "loading"}}
 
 
 # The two bodies that step 40 (version 1.3) added, frozen as it shipped them. The test of

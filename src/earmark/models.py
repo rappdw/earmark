@@ -19,6 +19,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -29,6 +30,8 @@ from earmark.recipients import normalize_address
 
 Source = Literal["apple_podcasts", "upload", "url", "youtube"]
 AUDIO_SOURCES: Final[frozenset[Source]] = frozenset({"upload", "url"})
+LinkSource = Literal["apple_podcasts", "youtube", "url"]  # what POST /v1/links accepts
+LINK_SOURCES: Final[frozenset[Source]] = frozenset({"apple_podcasts", "youtube", "url"})
 AUDIO_SHOW_ID: Final = "audio"  # the synthetic show id of upload and url episodes
 GUID_SHA256_PREFIX: Final = "sha256:"
 YOUTUBE_SHOW_ID: Final = "youtube"  # the synthetic show id of a YouTube episode
@@ -58,6 +61,7 @@ REQUEST_ERROR_TYPES: Final = frozenset(
     {
         "url_empty",
         "url_too_long",
+        "field_not_string",
         "to_invalid",
         "instructions_too_long",
         "title_too_long",
@@ -73,6 +77,7 @@ REQUEST_ERROR_TYPES: Final = frozenset(
 # The field names a request accepts, in the order error messages list them.
 JSON_FIELDS: Final = ("url", "to", "instructions", "title", "timestamp")
 FORM_FIELDS: Final = ("to", "instructions", "title", "timestamp")
+LINK_FIELDS: Final = ("url", "initial_prompt", "language")  # POST /v1/links
 
 MAX_INITIAL_PROMPT_CHARS: Final = 1000
 WHISPER_PROMPT_TOKENS: Final = 223  # documentation only: 448 // 2 - 1, faster-whisper 1.2.1
@@ -358,14 +363,18 @@ class TranscriptionRequest(RequestFields):
     @field_validator("url", mode="after")
     @classmethod
     def _normalise_url(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise PydanticCustomError("url_empty", "url must not be empty")
-        if len(v) > MAX_URL_CHARS:
-            raise PydanticCustomError(
-                "url_too_long", f"url is too long (at most {MAX_URL_CHARS} characters)"
-            )
-        return v
+        return _normalise_request_url(v)
+
+
+def _normalise_request_url(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise PydanticCustomError("url_empty", "url must not be empty")
+    if len(v) > MAX_URL_CHARS:
+        raise PydanticCustomError(
+            "url_too_long", f"url is too long (at most {MAX_URL_CHARS} characters)"
+        )
+    return v
 
 
 class UploadFields(RequestFields):
@@ -416,6 +425,26 @@ class V1UploadFields(Model):
                 "leave it out to detect the language",
             )
         return v
+
+
+class LinkFields(V1UploadFields):
+    """The JSON body of ``POST /v1/links``."""
+
+    url: str
+
+    @field_validator("url", "initial_prompt", "language", mode="before")
+    @classmethod
+    def _must_be_string(cls, v: object, info: ValidationInfo) -> object:
+        if v is None and info.field_name != "url":
+            return None
+        if not isinstance(v, str):
+            raise PydanticCustomError("field_not_string", f"{info.field_name} must be a string")
+        return v
+
+    @field_validator("url", mode="after")
+    @classmethod
+    def _normalise_url(cls, v: str) -> str:
+        return _normalise_request_url(v)
 
 
 class CallFields(V1UploadFields):
@@ -659,6 +688,10 @@ class Job(Model):
     harmonize: bool | None = None  # call only
     owner: OwnerId = OPERATOR_OWNER  # the token holder who made a /v1 job
 
+    def is_link(self) -> bool:
+        """A /v1 job made from a link: delivery 'none', kind 'ingest', source not 'upload'."""
+        return self.delivery == "none" and self.kind == "ingest" and self.source in LINK_SOURCES
+
     def decode_options(self) -> DecodeOptions | None:
         """None for a mail job or a summary, else the options of this /v1 job."""
         if self.delivery == "mail" or self.kind == "summary":
@@ -670,15 +703,20 @@ class Job(Model):
     @model_validator(mode="after")
     def _delivery_rules(self) -> Self:
         if self.delivery == "none":
+            upload_shape = self.source == "upload" and self.title is None
+            link_shape = (
+                self.kind == "ingest" and self.source in LINK_SOURCES and self.upload_file is None
+            )
             if (
-                self.source != "upload"
+                not (upload_shape or link_shape)
                 or self.to is not None
                 or self.instructions != ""
-                or self.title is not None
                 or self.upload_name is not None
                 or self.delivery_state is not None
             ):
-                raise ValueError("a delivery-free job is an upload with no recipient or mail")
+                raise ValueError(
+                    "a delivery-free job is an upload, or a link job, with no recipient or mail"
+                )
         elif (
             self.initial_prompt is not None
             or self.language is not None
@@ -753,7 +791,7 @@ class Job(Model):
             if self.upload_file is None or self.content_sha256 is None:
                 raise ValueError("an upload job requires upload_file and content_sha256")
         else:
-            if self.url is None:
+            if self.url is None and not (self.delivery == "none" and self.purged_at is not None):
                 raise ValueError("a job requires url")
             if self.upload_file is not None:
                 raise ValueError("only an upload job has upload_file")

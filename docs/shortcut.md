@@ -183,7 +183,7 @@ The API's message is shown as is, in `detail`.
 | 413 | `the upload is larger than the <limit> limit (EARMARK_MAX_UPLOAD_MB)` | The file is over the cap. |
 | 415 | `send JSON (Content-Type: application/json) or a multipart form (Content-Type: multipart/form-data)` | The body is neither. |
 | 415 | `the file does not look like audio: <…>` | The file's name and content type are not audio. |
-| 422 | `That is not a valid link. Share an episode from Apple Podcasts.` | The shared text is not a URL. |
+| 422 | `That is not a valid link. Share a podcast episode, a YouTube video or a link to an audio file.` | The shared text is not a URL. |
 | 422 | `This links to a whole show. Share a single episode instead.` | The link has no episode (`?i=`). |
 | 422 | `This Apple link is not a podcast episode.` | An Apple link of another kind. |
 | 422 | `This YouTube link is not a single video. Share a video, not a channel, playlist or search.` | The YouTube link is a channel, a playlist, a search or another page. |

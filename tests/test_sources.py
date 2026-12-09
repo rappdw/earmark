@@ -257,3 +257,40 @@ def test_sha256_file_and_content_key_match_file_key(tmp_path: Path) -> None:
     other = tmp_path / "other.mp3"
     other.write_bytes(b"different")
     assert file_key(other) != file_key(path)
+
+
+def test_clean_title_and_url_file_title() -> None:
+    from earmark.sources import clean_title, url_file_title
+
+    assert clean_title(None) is None
+    assert clean_title("  \n\x1b ") is None
+    assert clean_title(" a\nb‮c ") == "a bc"
+    assert len(clean_title("t" * 500) or "") == 200
+    assert url_file_title("https://h.example/media/talk%2042.mp3?x=1") == "talk 42.mp3"
+    assert url_file_title("https://h.example/") is None
+    assert url_file_title("https://h.example") is None
+    assert url_file_title("https://h.example/a/b/") == "b"
+
+
+def test_link_subject_names_no_path_or_query() -> None:
+    from earmark.sources import link_subject
+
+    assert link_subject(parse_source_url(APPLE)) == APPLE
+    assert link_subject(parse_source_url("https://youtu.be/k3Jx9Qp2LmA?si=zzz")) == (
+        "YouTube video k3Jx9Qp2LmA"
+    )
+    subject = link_subject(parse_source_url("https://audio.example.net:8443/MARK/x.mp3?sig=Q"))
+    assert subject == "audio URL on audio.example.net:8443"
+
+
+def test_content_episode_matches_audio_episode_for_a_url_job() -> None:
+    from earmark.sources import content_episode
+
+    plain = content_episode(SHA)
+    assert (plain.source, plain.key, plain.guid, plain.title) == (
+        "url",
+        content_key(SHA),
+        f"sha256:{SHA}",
+        "",
+    )
+    assert audio_episode(_job(title="T"), SHA) == content_episode(SHA, title="T", source="url")

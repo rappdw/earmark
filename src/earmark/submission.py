@@ -12,6 +12,7 @@ from earmark.models import (
     OPERATOR_OWNER,
     OPERATOR_PRINCIPAL,
     CallFields,
+    LinkFields,
     Principal,
     SummaryFields,
     TranscriptionRequest,
@@ -20,9 +21,8 @@ from earmark.models import (
     summary_input_bytes,
 )
 from earmark.recipients import RecipientPolicy, mask_address
-from earmark.sources import parse_source_url, url_host
+from earmark.sources import link_subject, parse_source_url
 from earmark.staging import StagedUpload, Staging
-from earmark.youtube.links import video_id_from_canonical
 
 logger = logging.getLogger(__name__)
 
@@ -56,13 +56,33 @@ class Intake:
                 shared_at=request.timestamp,
             )
         )
-        if parsed.source == "apple_podcasts":
-            subject = parsed.url
-        elif parsed.source == "youtube":
-            subject = f"YouTube video {video_id_from_canonical(parsed.url)}"
-        else:
-            subject = f"audio URL on {url_host(parsed.url)}"
-        self._log(enqueued, subject, request.to, request.instructions)
+        self._log(enqueued, link_subject(parsed), request.to, request.instructions)
+        return enqueued
+
+    def submit_link(
+        self, fields: LinkFields, /, *, principal: Principal = OPERATOR_PRINCIPAL
+    ) -> Enqueued:
+        """Classify the link and enqueue a delivery-free link job. Raises
+        ``UnsupportedUrlError``. No recipient check: nothing is sent."""
+        parsed = parse_source_url(fields.url)
+        enqueued = self.store.enqueue(
+            NewJob(
+                source=parsed.source,
+                to=None,
+                url=parsed.url,
+                delivery="none",
+                initial_prompt=fields.initial_prompt,
+                language=fields.language,
+                owner=principal.owner,
+            )
+        )
+        logger.info(
+            "enqueued job %s: link: %s, no delivery (created=%s)%s",
+            enqueued.job.id,
+            link_subject(parsed),
+            enqueued.created,
+            _for(principal),
+        )
         return enqueued
 
     def submit_upload(

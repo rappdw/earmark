@@ -407,7 +407,8 @@ def check_playable(video_id: str, info: Mapping[str, Any], warnings: Sequence[st
 
 def _too_large(max_bytes: int) -> PermanentError:
     return PermanentError(
-        f"the YouTube audio is larger than the EARMARK_MAX_AUDIO_MB limit ({max_bytes // MIB} MiB)"
+        f"the YouTube audio is larger than the EARMARK_MAX_AUDIO_MB limit ({max_bytes // MIB} MiB)",
+        link_failure="too_large",
     )
 
 
@@ -417,8 +418,11 @@ def _http_status_error(status: object) -> EarmarkError:
     if status == 403:
         return _refusal("http_403")
     if status in (408, 429) or 500 <= status <= 599:
-        return TransientError(f"YouTube answered HTTP {status}; earmark tries again later")
-    return PermanentError(f"YouTube answered HTTP {status}")
+        return TransientError(
+            f"YouTube answered HTTP {status}; earmark tries again later",
+            link_failure="youtube_failed",
+        )
+    return PermanentError(f"YouTube answered HTTP {status}", link_failure="youtube_failed")
 
 
 def _related(inner: BaseException) -> list[BaseException]:
@@ -453,10 +457,14 @@ def classify_error(
             return _http_status_error(getattr(item, "status", None))
     for item in chain:
         if isinstance(item, errors.transport_error):
-            return TransientError(f"could not reach YouTube ({type(item).__name__})")
+            return TransientError(
+                f"could not reach YouTube ({type(item).__name__})", link_failure="youtube_failed"
+            )
     for item in chain:
         if isinstance(item, errors.content_too_short):
-            return TransientError("the YouTube download was cut short")
+            return TransientError(
+                "the YouTube download was cut short", link_failure="youtube_failed"
+            )
     if isinstance(inner, errors.geo_restricted):
         return _refusal("geo")
     if isinstance(inner, errors.extractor_error):
@@ -604,7 +612,9 @@ class YtDlpYoutubeSource:
             if progress.reason == "too_large":
                 raise _too_large(self._max_bytes) from exc
             if progress.reason == "deadline":
-                raise TransientError("the YouTube download took longer than 1 hour") from exc
+                raise TransientError(
+                    "the YouTube download took longer than 1 hour", link_failure="youtube_failed"
+                ) from exc
             mapped = classify_error(exc, self.runtime.errors, log.warnings)
             if mapped is not None:
                 raise mapped from exc
@@ -613,7 +623,7 @@ class YtDlpYoutubeSource:
             raise _refusal("nothing")
         size_on_disk = path.stat().st_size
         if size_on_disk == 0:
-            raise TransientError("the YouTube download was empty")
+            raise TransientError("the YouTube download was empty", link_failure="youtube_failed")
         if size_on_disk > self._max_bytes:
             path.unlink(missing_ok=True)
             raise _too_large(self._max_bytes)

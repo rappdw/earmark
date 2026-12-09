@@ -100,6 +100,23 @@ class V1Env:
         assert response.status_code == 202, response.text
         return str(response.json()["job_id"])
 
+    def post_link(
+        self,
+        url: str | None = None,
+        *,
+        headers: dict[str, str] | None = None,
+        json_body: Any = ...,
+        **fields: Any,
+    ) -> Any:
+        """POST /v1/links with a JSON body: ``url`` and ``fields``, or ``json_body`` as given."""
+        payload: Any = {"url": url, **fields} if json_body is ... else json_body
+        return self.client.post("/v1/links", json=payload, headers=headers)
+
+    def submit_link(self, url: str, **fields: Any) -> str:
+        response = self.post_link(url, **fields)
+        assert response.status_code == 202, response.text
+        return str(response.json()["job_id"])
+
     def person(self, label: str) -> dict[str, str]:
         """The headers of a newly issued person token."""
         return person_headers(self.jobs, label)

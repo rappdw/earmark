@@ -11,16 +11,22 @@ from earmark.api.app import STORE_UNAVAILABLE_DETAIL
 from earmark.api.auth import FORBIDDEN_DETAIL, UNAUTHORIZED_DETAIL
 from earmark.api.v1 import API_V1_VERSION
 from earmark.fetch import MIB, limit_text
+from earmark.link_jobs import APPLE_SKIP_TEXTS, LINK_FAILURE_MESSAGES, LINK_JOB_TEXTS
 from earmark.models import (
+    LINK_FIELDS,
     MAX_INITIAL_PROMPT_CHARS,
     MAX_SUMMARY_INSTRUCTIONS_CHARS,
     WHISPER_LANGUAGES,
 )
+from earmark.resolve.apple import MESSAGES
 from earmark.summarize.base import CONTEXT_PREFIX, NOT_CONFIGURED
 from earmark.transcripts import JOB_NOT_FOUND, NOT_YET, NOT_YET_AT_STAGE, SKIPPED
 from earmark.v1_jobs import (
     CALL_ONLY_MULTIPART,
     DELETE_FAILED,
+    LINK_BODY_TOO_LARGE,
+    LINK_MISSING_BODY,
+    LINK_ONLY_JSON,
     NOT_A_SUMMARY,
     NOT_A_SUMMARY_CALL,
     NOT_A_TRANSCRIPTION,
@@ -50,16 +56,18 @@ from tests.api_v1_examples import (
     STEP37_EXAMPLES,
     STEP39_EXAMPLES,
     STEP40_EXAMPLES,
+    STEP42_EXAMPLES,
     build_examples,
 )
 from tests.doc_helpers import between_markers, read_doc
 from tests.test_docs import _assert_placeholders
 
+# Version 1.4 (step 42) was 50cca8c13491d85e36ab7b46fa832907ffbcd4e03f355503232825a5931a7658.
 # Version 1.0 (step 36) was 6823155ddaee3f08f01abb72735a7f3390f9a987a8ab619cf891dc9f3fab419d.
 # Version 1.1 (step 37) was 89126dfad44ce1aa159548aa9226c3edac474f3c23c37d74c0afddb155ce9669.
 # Version 1.2 (step 39) was 1a14de4af55ee21d324d6952901d902d218250399e32a1e25966c35aa3a8e8fe.
 # Version 1.3 (step 40) was a1826e6ca0fdc874146da547ceb59b4494462f8bbee53edcc44ea0173a1bd0e6.
-API_V1_SHA256 = "50cca8c13491d85e36ab7b46fa832907ffbcd4e03f355503232825a5931a7658"
+API_V1_SHA256 = "8ed162a416a3415d9b842241062055d7e15146dc2b3880bc7662c7875fefc5ba"
 
 
 def _block() -> str:
@@ -103,7 +111,7 @@ def test_api_v1_examples_are_all_in_the_contract() -> None:
 
 
 def _table_details() -> list[tuple[int, str]]:
-    rows = re.findall(r"^\| (\d{3}) \| `(.+?)` \|", _block(), re.MULTILINE)
+    rows = re.findall(r"^\| (\d{3}) \| `(.+?)` \|", _section(10), re.MULTILINE)
     return [(int(status), detail) for status, detail in rows]
 
 
@@ -263,18 +271,19 @@ def test_api_v1_summary_failures_stated() -> None:
 
 
 def test_api_v1_revisions_listed() -> None:
-    text = re.sub(r"\s+", " ", _block().split("\n## 19. ")[1])
+    text = re.sub(r"\s+", " ", _block().split("\n## 20. ")[1])
     assert "**1.0** (step 36" in text
     assert "**1.1** (step 37" in text
     assert "**1.2** (step 39" in text
     assert "**1.3** (step 40" in text
     assert "**1.4** (step 42" in text
+    assert "**1.5** (step 43" in text
     assert "Additive" in text
 
 
 def test_api_v1_sections_are_numbered_in_order() -> None:
     numbers = [int(n) for n in re.findall(r"^## (\d+)\. ", _block(), re.MULTILINE)]
-    assert numbers == list(range(1, 20))
+    assert numbers == list(range(1, 21))
 
 
 def test_api_v1_step36_examples_still_hold(examples: dict[str, str]) -> None:
@@ -293,8 +302,13 @@ def test_api_v1_step36_examples_still_hold(examples: dict[str, str]) -> None:
             assert current == frozen
             continue
         old, new = frozen, json.loads(current)
-        assert set(new) - set(old) <= {"kind"}, name
+        assert set(new) - set(old) <= {"kind", "source", "title"}, name
         assert {k: new[k] for k in old} == old, name
+        assert new.get("source") is None, name
+        assert new.get("title") is None, name
+
+
+JOB_VIEWS = {"job-queued", "job-done", "deleted", "summary-job-done"}
 
 
 def test_api_v1_step37_examples_still_hold(examples: dict[str, str]) -> None:
@@ -315,6 +329,8 @@ def test_api_v1_step37_examples_still_hold(examples: dict[str, str]) -> None:
         current = examples[name]
         if name == "transcript-text":
             assert current == frozen
+        elif name in JOB_VIEWS:
+            assert json.loads(current) == {**frozen, "source": None, "title": None}, name
         else:
             assert json.loads(current) == frozen, name
 
@@ -333,6 +349,8 @@ def test_api_v1_step39_examples_still_hold(examples: dict[str, str]) -> None:
             assert current == frozen
         elif name == "whoami":
             assert json.loads(current) == {**frozen, "api_version": API_V1_VERSION}
+        elif name == "call-job-done":
+            assert json.loads(current) == {**frozen, "source": None, "title": None}
         else:
             assert json.loads(current) == frozen, name
 
@@ -344,12 +362,18 @@ def test_api_v1_step40_examples_still_hold(examples: dict[str, str]) -> None:
     assert json.loads(examples["forbidden"]) == STEP40_EXAMPLES["forbidden"]
 
 
+def test_api_v1_step42_examples_still_hold(examples: dict[str, str]) -> None:
+    assert STEP42_EXAMPLES == {"summary-warm": {"state": "loading"}}
+    for name, frozen in STEP42_EXAMPLES.items():
+        assert json.loads(examples[name]) == frozen
+
+
 def test_api_v1_version_stated() -> None:
     block = _block()
     assert "This is version 1 of the API" in block
     intro = read_doc("contract/api-v1.md").split("<!-- api-v1:begin -->")[0]
-    assert "Version 1.4 (step 42" in re.sub(r"\s+", " ", intro)
-    assert API_V1_VERSION == "1.4"
+    assert "Version 1.5 (step 43" in re.sub(r"\s+", " ", intro)
+    assert API_V1_VERSION == "1.5"
     _, whoami = _example("whoami")
     assert json.loads(whoami)["api_version"] == API_V1_VERSION
     assert f'`"{API_V1_VERSION}"`' in block
@@ -430,3 +454,100 @@ def test_api_v1_warm_stated() -> None:
         assert needle in text, needle
     rows = re.findall(r"^\| 503 \| `.+?` \| (.+?) \|$", _block(), re.MULTILINE)
     assert any("POST /v1/summaries/warm" in when for when in rows)
+
+
+# -- section 19: POST /v1/links ------------------------------------------------------------------
+
+
+def _link_http_texts() -> set[str]:
+    allowed = ", ".join(LINK_FIELDS)
+    return {
+        UNAUTHORIZED_DETAIL,
+        LINK_BODY_TOO_LARGE,
+        LINK_ONLY_JSON,
+        LINK_MISSING_BODY,
+        "request body is not valid JSON",
+        "request body must be a JSON object sent with Content-Type: application/json",
+        f"unknown field '<name>' (allowed: {allowed})",
+        "url is required",
+        "url must be a string",
+        "initial_prompt must be a string",
+        "language must be a string",
+        "url must not be empty",
+        "url is too long (at most 2048 characters)",
+        *(
+            MESSAGES[p]
+            for p in (
+                "malformed",
+                "show_link",
+                "not_episode",
+                "credentials",
+                "youtube_not_video",
+                "youtube_bad_id",
+            )
+        ),
+        "initial_prompt is too long (at most 1000 characters)",
+        "language must be a Whisper language code such as 'en'; "
+        "leave it out to detect the language",
+        STORE_UNAVAILABLE_DETAIL,
+    }
+
+
+def _link_rows() -> list[tuple[str, str]]:
+    rows = re.findall(r"^\| (`\w+`|\d{3}) \| `(.+?)` \|", _section(19), re.MULTILINE)
+    return [(where, text) for where, text in rows]
+
+
+def test_api_v1_link_texts_match() -> None:
+    texts = [text for _, text in _link_rows()]
+    expected = _link_http_texts() | set(LINK_JOB_TEXTS)
+    assert set(texts) == expected
+    assert len(texts) == len(expected)  # each text once
+
+
+def test_api_v1_link_text_statuses() -> None:
+    where = {text: w for w, text in _link_rows()}
+    for text in LINK_JOB_TEXTS:
+        assert where[text] == ("`skipped`" if text in APPLE_SKIP_TEXTS else "`failed`"), text
+    assert where[LINK_BODY_TOO_LARGE] == "413"
+    assert where[LINK_ONLY_JSON] == "415"
+    assert where[LINK_MISSING_BODY] == "422"
+    assert where[UNAUTHORIZED_DETAIL] == "401"
+    assert where[STORE_UNAVAILABLE_DETAIL] == "503"
+
+
+def test_api_v1_section_19_states() -> None:
+    text = _flat(19)
+    for needle in (
+        "skipped",
+        "queued",
+        "404",
+        "2048 characters",
+        "EARMARK_MAX_AUDIO_MB",
+        "private network address",
+        "202",
+        "Location: /v1/jobs/<job_id>",
+    ):
+        assert needle in text, needle
+
+
+def test_api_v1_link_examples_shape(examples: dict[str, str]) -> None:
+    queued = json.loads(examples["link-job-queued"])
+    assert queued["title"] is None
+    assert queued["source"] == "youtube"
+    done = json.loads(examples["link-job-done"])
+    assert done["title"] == "The roadmap, explained"
+    assert done["source"] == "youtube"
+    failed = json.loads(examples["link-job-failed"])
+    assert failed["error"] == LINK_FAILURE_MESSAGES["too_large"]
+    assert failed["source"] == "url"
+    assert failed["title"] == "talk-42.mp3"
+    for name in ("job-queued", "job-done", "deleted", "summary-job-done", "call-job-done"):
+        body = json.loads(examples[name])
+        assert body["source"] is None, name
+        assert body["title"] is None, name
+    # "present as null", not absent: the contract's own text shows the keys
+    for name in ("job-queued", "call-job-done"):
+        _, shown = _example(name)
+        assert '"source": null' in shown
+        assert '"title": null' in shown

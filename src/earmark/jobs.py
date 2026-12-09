@@ -15,6 +15,7 @@ import json
 import math
 import re
 import sqlite3
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -23,6 +24,8 @@ from typing import Final
 from earmark.config import Settings
 from earmark.db import Database, MissingDatabaseError, database_path, open_database
 from earmark.models import (
+    LINK_SOURCES,
+    MAX_TITLE_CHARS,
     MAX_UTC_OFFSET_MIN,
     OPERATOR_OWNER,
     Clock,
@@ -46,6 +49,7 @@ _MAX_EXPONENT: Final = 16
 NO_DATA_DIR: Final = "EARMARK_DATA_DIR ({path}) does not exist"
 NO_DATABASE: Final = "there is no job database in EARMARK_DATA_DIR ({path})"
 _JOB_ID_RE: Final = re.compile(r"[0-9a-f]{32}")
+_SHA256_RE: Final = re.compile(r"[0-9a-f]{64}")
 _OWNER_RE: Final = re.compile(r"operator|[0-9a-f]{32}")
 
 
@@ -170,6 +174,22 @@ def _v1_dedupe_key(
             ["ingest", "upload", "none", "sha256:" + content_sha256, initial_prompt, language],
             owner,
         ),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _link_dedupe_key(
+    source: Source,
+    url: str,
+    initial_prompt: str | None,
+    language: str | None,
+    owner: str = OPERATOR_OWNER,
+) -> str:
+    """The first element, ``"link"``, differs from every other kind's key."""
+    payload = json.dumps(
+        _owned(["link", source, url, initial_prompt, language], owner),
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -372,6 +392,8 @@ class JobStore:
             )
         elif new.kind == "summary" and new.content_sha256 is not None:
             key = _summary_dedupe_key(new.content_sha256, new.owner)
+        elif new.delivery == "none" and new.source != "upload" and new.url is not None:
+            key = _link_dedupe_key(new.source, new.url, new.initial_prompt, new.language, new.owner)
         elif new.delivery == "none" and new.content_sha256 is not None:
             key = _v1_dedupe_key(new.content_sha256, new.initial_prompt, new.language, new.owner)
         elif new.to is not None:
@@ -485,6 +507,23 @@ class JobStore:
                     "decode options"
                 )
             return "sha256:" + new.content_sha256
+        if new.delivery == "none" and new.source != "upload":
+            if (
+                new.source not in LINK_SOURCES
+                or new.url is None
+                or not new.url.strip()
+                or new.to is not None
+                or new.instructions != ""
+                or new.title is not None
+                or new.upload_file is not None
+                or new.upload_name is not None
+                or new.content_sha256 is not None
+            ):
+                raise ValueError(
+                    "a delivery-free link job has a source of apple_podcasts, youtube or url "
+                    "and a url, and no recipient, instructions, title, upload or content_sha256"
+                )
+            return new.url
         if new.delivery == "none":
             if (
                 new.source != "upload"
@@ -574,7 +613,7 @@ class JobStore:
                 rows = conn.execute(
                     """
                     UPDATE jobs
-                    SET purged_at = :now, initial_prompt = NULL,
+                    SET purged_at = :now, initial_prompt = NULL, url = NULL, title = NULL,
                         dedupe_key = 'purged:' || id, updated_at = :now
                     WHERE id IN (SELECT value FROM json_each(:ids))
                     RETURNING *
@@ -658,6 +697,40 @@ class JobStore:
             RETURNING *
             """,
             {"key": episode_key},
+        )
+
+    def set_link_title(self, claim: Claim, title: str | None) -> None:
+        """Record a link job's cleaned title; None when it has none."""
+        if title is not None and (
+            not 1 <= len(title) <= MAX_TITLE_CHARS
+            or any((ch.isspace() and ch != " ") or unicodedata.category(ch) == "Cc" for ch in title)
+        ):
+            raise ValueError("a title is 1 to 200 characters of one line")
+        self._fenced(
+            claim,
+            """
+            UPDATE jobs SET title = :title, updated_at = :now
+            WHERE id = :id AND status = 'running' AND lease_token = :token
+            RETURNING *
+            """,
+            {"title": title},
+        )
+
+    def set_link_content(self, claim: Claim, content_sha256: str, episode_key: str) -> None:
+        """Record the hash of the audio a link job downloaded, and its episode key. A retry
+        overwrites them: its download may differ."""
+        if _SHA256_RE.fullmatch(content_sha256) is None:
+            raise ValueError("content_sha256 must be 64 lowercase hex characters")
+        if not is_episode_key(episode_key):
+            raise ValueError("episode_key must be 20 lowercase hex characters")
+        self._fenced(
+            claim,
+            """
+            UPDATE jobs SET content_sha256 = :sha, episode_key = :key, updated_at = :now
+            WHERE id = :id AND status = 'running' AND lease_token = :token
+            RETURNING *
+            """,
+            {"sha": content_sha256, "key": episode_key},
         )
 
     def complete(self, claim: Claim, result: JobResult | None = None) -> Job:
@@ -919,8 +992,8 @@ class JobStore:
                 """
                 UPDATE jobs
                 SET status = 'failed', error = :error, purged_at = :now,
-                    initial_prompt = NULL, dedupe_key = 'purged:' || id,
-                    lease_token = NULL, updated_at = :now
+                    initial_prompt = NULL, url = NULL, title = NULL,
+                    dedupe_key = 'purged:' || id, lease_token = NULL, updated_at = :now
                 WHERE owner = :owner AND status = 'queued' AND delivery = 'none'
                 RETURNING *
                 """,

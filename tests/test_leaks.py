@@ -719,6 +719,82 @@ def test_v1_enqueue_log_line(tmp_path: Path, log_stream: io.StringIO) -> None:
     )
 
 
+# -- links (step 43) -----------------------------------------------------------------------
+
+LINK_APPLE = "https://podcasts.apple.com/us/podcast/id1200361736?i=1000655720058"
+LINK_YT_ID = "k3Jx9Qp2LmA"
+LINK_DIRECT = "https://audio.example.net/MARKPATH/x.mp3?sig=MARKQUERY"
+
+
+def test_v1_link_job_leaks_nothing(tmp_path: Path, log_stream: io.StringIO) -> None:
+    from earmark.fakes import FakeYoutubeSource
+    from earmark.youtube.links import youtube_episode
+    from tests.v1_env import v1_env
+
+    fakes = make_fake_backends(tmp_path / "data")
+    apple = fakes.resolver.resolve(LINK_APPLE).model_copy(update={"title": "MARKTITLE-ap"})
+    fakes.resolver = type(fakes.resolver)(episodes={LINK_APPLE: apple})
+    fakes.youtube = FakeYoutubeSource(
+        episodes={
+            LINK_YT_ID: youtube_episode(
+                LINK_YT_ID,
+                title="MARKTITLE-yt",
+                channel="MARKCHANNEL",
+                published_at=None,
+                published_date_only=False,
+                duration_s=None,
+            )
+        }
+    )
+    segments = (Segment(start=0.0, end=3.0, text=V1_TEXT),)
+    with v1_env(tmp_path, fakes=fakes, segments=segments) as v1:
+        person = v1.person("alex")
+        token = person["Authorization"].removeprefix("Bearer ")
+        ids = [
+            v1.submit_link(LINK_APPLE, headers=person, initial_prompt=V1_PROMPT),
+            v1.submit_link(f"https://youtu.be/{LINK_YT_ID}", headers=person),
+            v1.submit_link(LINK_DIRECT, headers=person),
+        ]
+        for job_id in ids:
+            assert v1.run().id == job_id
+            assert v1.client.get(f"/v1/jobs/{job_id}", headers=person).status_code == 200
+            assert V1_TEXT in v1.transcript(job_id, headers=person).text
+            assert V1_TEXT in v1.transcript(job_id, "text", headers=person).text
+        # a failed link job logs nothing of the request either
+        v1.fakes.fetcher.fail_next(
+            PermanentFetchError("audio request failed", host="audio.example.net")
+        )
+        failed = v1.submit_link(LINK_DIRECT + "2", headers=person)
+        assert v1.run().id == failed
+        before = _v1_bytes(tmp_path / "data")
+        assert any(b"MARKTITLE-ap" in data for data in before.values())  # the check can see it
+        assert any(b"MARKPATH" in data for data in before.values())
+        for job_id in (*ids, failed):
+            assert v1.client.delete(f"/v1/jobs/{job_id}", headers=person).status_code == 200
+        v1.jobs.checkpoint()
+        files = _v1_bytes(tmp_path / "data")
+    text = log_stream.getvalue()
+    assert "enqueued job" in text
+    assert "audio.example.net" in text  # a direct URL appears as its host
+    assert "YouTube video " + LINK_YT_ID in text
+    for marker in (
+        "MARKPROMPT",
+        "MARKTEXT",
+        "MARKTITLE",
+        "MARKCHANNEL",
+        "MARKPATH",
+        "MARKQUERY",
+        "sig=",
+        token,
+    ):
+        assert marker not in text, marker
+    # after the purge nothing of the title or the link is on disk, the database included
+    assert "earmark.db" in files
+    for name, data in files.items():
+        for needle in (b"MARKTITLE", b"MARKPATH", b"MARKQUERY", b"MARKPROMPT", b"MARKTEXT"):
+            assert needle not in data, (name, needle)
+
+
 # -- calls and whoami (step 39) ------------------------------------------------------------
 
 CALL_NEAR_NAME = "MARKNEAR-q7.wav"

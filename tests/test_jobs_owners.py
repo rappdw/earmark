@@ -192,3 +192,23 @@ def test_unversioned_mail_jobs_are_the_operators(tmp_path: Path) -> None:
     store = _store(tmp_path)
     job = store.enqueue(new_podcast_job("https://podcasts.apple.com/us/podcast/x/id1?i=2")).job
     assert job.owner == OPERATOR_OWNER
+
+
+def test_fail_revoked_queued_clears_link(tmp_path: Path) -> None:
+    from earmark.jobs import NewJob
+
+    store = _store(tmp_path)
+    link = NewJob(
+        source="url",
+        to=None,
+        url="https://media.example.org/talk-42.mp3",
+        delivery="none",
+        owner=ALEX,
+    )
+    job = store.enqueue(link).job
+    [failed] = store.fail_revoked_queued(ALEX)
+    assert failed.id == job.id
+    assert failed.url is None
+    assert failed.title is None
+    assert failed.purged_at is not None
+    assert failed.status == "failed"

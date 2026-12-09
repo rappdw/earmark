@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -285,8 +286,12 @@ def test_v1_job_view_fields(tmp_path: Path) -> None:
             "language",
             "duration_s",
             "purged_at",
+            "source",
+            "title",
         ]
         assert queued["language"] == "de"
+        assert queued["source"] is None
+        assert queued["title"] is None
         assert queued["duration_s"] is None
         assert queued["status"] == "queued"
         v1.run()
@@ -404,3 +409,13 @@ def test_purge_leaves_a_transcription_untouched_by_a_summary_purge(tmp_path: Pat
         summary_job = _summary_done(v1)
         assert v1.client.delete(f"/v1/jobs/{summary_job}").status_code == 200
         assert v1.transcript(audio_job).status_code == 200
+
+
+def test_transcript_without_hash_is_unreadable(tmp_path: Path) -> None:
+    with v1_env(tmp_path) as v1:
+        job_id = v1.submit_link("https://media.example.org/talk-42.mp3")
+        v1.run()
+        with closing(sqlite3.connect(v1.data_dir / "earmark.db")) as conn, conn:
+            conn.execute("UPDATE jobs SET content_sha256 = NULL WHERE id = ?", (job_id,))
+        response = v1.transcript(job_id)
+        assert (response.status_code, response.json()) == (500, {"detail": V1_UNREADABLE})

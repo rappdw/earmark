@@ -25,19 +25,26 @@ from earmark.jobs import Enqueued, JobActiveError, JobNotFoundError
 from earmark.models import (
     CALL_FILE_FIELDS,
     CALL_FORM_FIELDS,
+    LINK_FIELDS,
     SUMMARY_FIELDS,
     V1_FORM_FIELDS,
     CallFields,
+    LinkFields,
     Principal,
     SummaryFields,
     V1UploadFields,
 )
+from earmark.resolve.apple import UnsupportedUrlError
 from earmark.staging import StagedUpload, Staging
 from earmark.submission import Intake
 from earmark.summarize.base import Warmer
 from earmark.transcripts import JOB_NOT_FOUND, JSON_MEDIA_TYPE, TranscriptUnavailable
 from earmark.v1_jobs import (
     CALL_ONLY_MULTIPART,
+    LINK_BODY_TOO_LARGE,
+    LINK_MAX_BODY_BYTES,
+    LINK_MISSING_BODY,
+    LINK_ONLY_JSON,
     STILL_ACTIVE,
     SUMMARIES_OFF,
     SUMMARY_BODY_TOO_LARGE,
@@ -56,7 +63,7 @@ from earmark.v1_jobs import (
 
 logger = logging.getLogger(__name__)
 
-API_V1_VERSION: Final = "1.4"
+API_V1_VERSION: Final = "1.5"
 _UNAVAILABLE_STATUS: Final = {"not_ready": 409, "gone": 410, "unreadable": 500}
 _NO_STORE: Final = {"Cache-Control": "no-store"}
 
@@ -208,6 +215,50 @@ def add_v1_routes(
             raise HTTPException(status_code=415, detail=CALL_ONLY_MULTIPART)
         try:
             enqueued = await submit_call(request)
+        except ClientDisconnect:
+            logger.info("client disconnected during the request")
+            return Response(status_code=400)  # nobody is listening
+        job = enqueued.job
+        body = V1Accepted(job_id=job.id, status=job.status)
+        return JSONResponse(
+            body.model_dump(mode="json"),
+            status_code=202,
+            headers={"Location": f"/v1/jobs/{job.id}"},
+        )
+
+    async def read_link_body(request: Request) -> LinkFields:
+        too_large = HTTPException(status_code=413, detail=LINK_BODY_TOO_LARGE)
+        declared = request.headers.get("content-length", "").strip()
+        if declared.isascii() and declared.isdigit() and int(declared) > LINK_MAX_BODY_BYTES:
+            raise too_large
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > LINK_MAX_BODY_BYTES:
+                raise too_large
+        if not body:
+            raise HTTPException(status_code=422, detail=LINK_MISSING_BODY)
+        try:
+            return LinkFields.model_validate_json(bytes(body))
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=422, detail=_validation_detail(exc, LINK_FIELDS, LINK_MISSING_BODY)
+            ) from None
+
+    @router.post("/v1/links", status_code=202)
+    async def links(request: Request) -> Response:
+        # No outbound request here: the worker resolves and downloads.
+        if media_type(request.headers.get("content-type")) != "application/json":
+            raise HTTPException(status_code=415, detail=LINK_ONLY_JSON)
+        try:
+            fields = await read_link_body(request)
+            principal = _principal(request)
+            try:
+                enqueued = await run_in_threadpool(
+                    partial(intake.submit_link, fields, principal=principal)
+                )
+            except UnsupportedUrlError as exc:
+                raise HTTPException(status_code=422, detail=exc.message) from None
         except ClientDisconnect:
             logger.info("client disconnected during the request")
             return Response(status_code=400)  # nobody is listening

@@ -10,7 +10,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Final, Literal
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from earmark.endpoint import host_label
 from earmark.models import (
@@ -19,6 +19,7 @@ from earmark.models import (
     MAX_URL_CHARS,
     Episode,
     Job,
+    Source,
     content_key,
 )
 from earmark.resolve.apple import APPLE_HOSTS, UnsupportedUrlError, parse_apple_url
@@ -163,15 +164,44 @@ def sha256_file(path: Path, /) -> str:
     return digest.hexdigest()
 
 
+def clean_title(raw: str | None, /) -> str | None:
+    """One line of untrusted text, cut to 200 characters; None when nothing is left."""
+    if raw is None:
+        return None
+    cleaned = _clean_text(raw)[:MAX_AUDIO_TITLE_CHARS].strip()
+    return cleaned or None
+
+
+def url_file_title(url: str, /) -> str | None:
+    """The cleaned last non-empty path segment of a direct URL; None when the path has none."""
+    segments = [s for s in urlsplit(url).path.split("/") if s]
+    return clean_title(unquote(segments[-1])) if segments else None
+
+
+def link_subject(parsed: SourceUrl, /) -> str:
+    """What a log line may say about a link: the canonical Apple URL, ``YouTube video <id>``,
+    or ``audio URL on <host>``."""
+    if parsed.source == "apple_podcasts":
+        return parsed.url
+    if parsed.source == "youtube":
+        return "YouTube video " + (parse_qs(urlsplit(parsed.url).query).get("v") or ["?"])[0]
+    return "audio URL on " + url_host(parsed.url)
+
+
 def audio_episode(job: Job, sha256_hex: str) -> Episode:
     """The episode of an upload or direct-URL job, identified by its audio bytes."""
+    return content_episode(sha256_hex, title=audio_title(job), source=job.source)
+
+
+def content_episode(sha256_hex: str, /, *, title: str = "", source: Source = "url") -> Episode:
+    """An episode identified by its audio bytes alone (key ``content_key``, guid ``sha256:``)."""
     return Episode(
         key=content_key(sha256_hex),
-        source=job.source,
+        source=source,
         show_id=AUDIO_SHOW_ID,
         episode_id="",
         guid=GUID_SHA256_PREFIX + sha256_hex,
-        title=audio_title(job),
+        title=title,
         show_title="",
         published_at=None,
         duration_s=None,

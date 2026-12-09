@@ -205,7 +205,7 @@ class Staging:
             if job.source == "upload":
                 for name in upload_files(job):
                     self.remove_upload(name)
-            elif job.source in ("url", "youtube"):
+            else:
                 self.clear_download(job.id)
         except (OSError, ValueError) as exc:
             logger.warning(

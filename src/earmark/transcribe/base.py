@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Protocol
 
 from earmark.artifacts import ArtifactStore
-from earmark.errors import PermanentError
+from earmark.errors import LinkFailure, PermanentError
 from earmark.models import (
     GUID_SHA256_PREFIX,
     DecodeOptions,
@@ -103,9 +103,13 @@ def segment_from(raw: SegmentLike, *, previous_start: float, duration_s: float) 
 class UnusableAudioError(PermanentError):
     """The file is not decodable audio, or decodes to no samples. The audio is deleted."""
 
+    link_failure: LinkFailure | None = "not_audio"
+
 
 class NoSpeechError(PermanentError):
     """The audio decoded but the engine found no speech. Permanent; the audio is kept."""
+
+    link_failure: LinkFailure | None = "no_speech"
 
 
 class CachedTranscriber:

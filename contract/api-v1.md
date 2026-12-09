@@ -5,7 +5,8 @@ use to have audio transcribed without any mail or push: upload audio, fetch the 
 by job id, delete it. Version 1.1 (step 37, 2026-11-28) added summaries on the operator's
 local model, additively. Version 1.2 (step 39, 2026-11-30) added two-channel calls and `whoami`,
 additively. Version 1.3 (step 40, 2026-11-30) added a token for each person, additively. Version 1.4
-(step 42, 2026-12-06) added warming the summary model, additively. It was written in step 36 (2026-11-28) for earshot, the operator's
+(step 42, 2026-12-06) added warming the summary model, additively. Version 1.5
+(step 43, 2026-12-08) added transcribing a link, additively. It was written in step 36 (2026-11-28) for earshot, the operator's
 meeting transcriber, which lives outside this repo. The text between the two markers below is
 the contract; a test pins it by hash. `/v1` changes only additively (new optional fields, new
 routes, new values of an informational field). A breaking change is `/v2`, with its own file.
@@ -32,6 +33,9 @@ This is version 1 of the API, under the path prefix `/v1`.
   transcript stay on the service's host, unless the operator chose a remote ASR server, which
   then receives the audio and the `initial_prompt`. A summary job sends its transcript and
   instructions only to the operator's local model server (section 3).
+- **Links are fetched.** A link job (section 19) makes the server fetch the link's audio: from
+  Apple Podcasts and the show's feed and audio host, from YouTube, or from the link's own host
+  and wherever it redirects. Nothing of the request but the link itself goes to them.
 - **Summaries are local.** They are made by a model server that the operator runs on the
   service's host or its private network, never by a cloud model.
 
@@ -108,7 +112,7 @@ Answers 200 with the job:
 | Field | Meaning |
 |---|---|
 | `job_id` | The id. |
-| `kind` | `transcription`, `summary` or `call`. New values may be added; a client must not assume only these. |
+| `kind` | `transcription` (an upload or a link, section 19), `summary` or `call`. New values may be added; a client must not assume only these. |
 | `status` | `queued`, `running`, `done`, `failed` or `skipped`. |
 | `stage` | Where the job is or stopped: informational, `null` or a string; new values may be added. A summary job's stage is `summarize`. |
 | `error` | Why a job failed or was skipped, or `null`. |
@@ -116,6 +120,8 @@ Answers 200 with the job:
 | `language` | For a transcription, the requested language until the job is done, then the transcript's language; `null` while the language is detected and unknown. For a call, the requested language when one was given; otherwise, once the job is done, the detected language when every channel in which speech was found agrees, else `null`. Always `null` for a summary. |
 | `duration_s` | The audio's length in seconds once the job is done, else `null`. For a call, the longer of its channels. Always `null` for a summary. |
 | `purged_at` | When the job was deleted, else `null`. |
+| `source` | `apple_podcasts`, `youtube` or `url` for a link job (section 19); `null` for an upload, a call and a summary. New values may be added. |
+| `title` | For a link job, the episode's title (Apple), the video's title (YouTube), or the file name at the end of a direct link's path, as one line of at most 200 characters cleaned of control characters; `null` until the server has read the link, when there is none, and after `DELETE`. It is third-party text: show it as text, never as markup. Always `null` for an upload, a call and a summary. |
 
 The answer is 404 for an id this API did not create, or one created with another person's
 token (section 17), and the response carries
@@ -135,7 +141,8 @@ with a delay; its `status` goes back to `queued` between attempts.
 Other states: 404 for an unknown job; 409 when the job is queued, running, failed or
 skipped; 410 when it was deleted or its transcript is gone; 500 when the stored transcript
 cannot be read. A summary job answers 409 here, naming the summary route. Section 10 lists the
-`detail` of each. A call's transcript adds to this shape (section 15).
+`detail` of each. A call's transcript adds to this shape (section 15). A link job's transcript is a
+transcription's.
 
 ## 7. GET /v1/jobs/{job_id}/summary
 
@@ -178,6 +185,9 @@ A repeated `DELETE` answers 200 with the same job, so a client can retry after a
   them, and every finished job that shared it becomes deleted too. A job of that kind that is
   still queued or running is left alone; if it had already found the transcript it finishes
   and its transcript is then 410, otherwise it makes its own.
+- **Links.** A link job's audio is the bytes the server downloaded. Its transcript is shared
+  with the same holder's other jobs, uploads included, whose audio has the same bytes and
+  options, and deleting one deletes it for all of them.
 - **Calls.** Deleting a call deletes the transcript of each of its channels (one per
   channel's audio with the call's `initial_prompt` and `language`), both staged files and the
   stored `initial_prompt`. The rule above applies to each channel: every finished job, a
@@ -190,14 +200,15 @@ A repeated `DELETE` answers 200 with the same job, so a client can retry after a
 - **Summaries.** A summary job's summary file and any input left are removed. A summary is
   never shared between jobs, so deleting one deletes only that job.
 - **What remains.** The job's row: its id, status, stage, error, times, language, duration,
-  `purged_at`, for a call its channels' peaks, skip reasons, languages and durations, and a
+  `purged_at`, for a link job its `source` (its link and `title` are removed), for a call its channels' peaks, skip reasons, languages and durations, and a
   hash of the audio (of each channel's audio for a call).
 - **Not shredding.** Files are unlinked and the database overwrites freed space, but
   filesystem blocks and backups of the server's data directory are outside earmark's reach.
 
 ## 10. Errors
 
-Every error is `{"detail": "<message>"}`. Text in angle brackets varies.
+Every error is `{"detail": "<message>"}`. Text in angle brackets varies. `POST /v1/links` and
+every `error` a link job can show are listed together in section 19.
 
 | Status | `detail` | When |
 |---|---|---|
@@ -279,7 +290,7 @@ tr tt uk ur uz vi yi yo zh yue
 
 Each block up to `DELETE` is the exact response of a job of 64 bytes of audio uploaded as
 `meeting.flac` with `language=en` and no prompt. The summary examples follow them, and the call
-examples follow those.
+examples follow those. The link examples (section 19) come last.
 
 `POST /v1/transcriptions`, 202:
 
@@ -304,7 +315,9 @@ examples follow those.
   "updated_at": "2026-11-28T09:00:00Z",
   "language": "en",
   "duration_s": null,
-  "purged_at": null
+  "purged_at": null,
+  "source": null,
+  "title": null
 }
 ```
 
@@ -331,7 +344,9 @@ examples follow those.
   "updated_at": "2026-11-28T09:10:05Z",
   "language": "en",
   "duration_s": 9.8,
-  "purged_at": null
+  "purged_at": null,
+  "source": null,
+  "title": null
 }
 ```
 
@@ -376,7 +391,9 @@ examples follow those.
   "updated_at": "2026-11-28T09:11:05Z",
   "language": "en",
   "duration_s": 9.8,
-  "purged_at": "2026-11-28T09:11:05Z"
+  "purged_at": "2026-11-28T09:11:05Z",
+  "source": null,
+  "title": null
 }
 ```
 
@@ -412,7 +429,9 @@ the instructions `Summarise the decisions as a Markdown list.`, 202:
   "updated_at": "2026-11-28T10:02:05Z",
   "language": null,
   "duration_s": null,
-  "purged_at": null
+  "purged_at": null,
+  "source": null,
+  "title": null
 }
 ```
 
@@ -455,7 +474,9 @@ The call examples are of two 1-second 16 kHz mono WAV files, `near` peaking at -
   "updated_at": "2026-11-30T09:20:05Z",
   "language": "en",
   "duration_s": 12.0,
-  "purged_at": null
+  "purged_at": null,
+  "source": null,
+  "title": null
 }
 ```
 
@@ -509,7 +530,7 @@ The call examples are of two 1-second 16 kHz mono WAV files, `near` peaking at -
 <!-- api-v1-example:whoami -->
 
 ```json
-{ "label": "operator", "api_version": "1.4" }
+{ "label": "operator", "api_version": "1.5" }
 ```
 
 `GET /v1/whoami` with a person's token labelled `alex`:
@@ -517,7 +538,7 @@ The call examples are of two 1-second 16 kHz mono WAV files, `near` peaking at -
 <!-- api-v1-example:whoami-person -->
 
 ```json
-{ "label": "alex", "api_version": "1.4" }
+{ "label": "alex", "api_version": "1.5" }
 ```
 
 `GET /jobs` with a person's token, 403:
@@ -534,6 +555,78 @@ The call examples are of two 1-second 16 kHz mono WAV files, `near` peaking at -
 
 ```json
 { "state": "loading" }
+```
+
+`POST /v1/links` with `{"url": "https://youtu.be/k3Jx9Qp2LmA"}`, 202:
+
+<!-- api-v1-example:link-accepted -->
+
+```json
+{ "job_id": "9e2d4f6a8b0c1d3e5f7a9b1c3d5e7f90", "status": "queued" }
+```
+
+`GET /v1/jobs/{job_id}` of that job right after; the title is not known yet:
+
+<!-- api-v1-example:link-job-queued -->
+
+```json
+{
+  "job_id": "9e2d4f6a8b0c1d3e5f7a9b1c3d5e7f90",
+  "kind": "transcription",
+  "status": "queued",
+  "stage": null,
+  "error": null,
+  "created_at": "2026-12-08T09:00:00Z",
+  "updated_at": "2026-12-08T09:00:00Z",
+  "language": null,
+  "duration_s": null,
+  "purged_at": null,
+  "source": "youtube",
+  "title": null
+}
+```
+
+The same job once done:
+
+<!-- api-v1-example:link-job-done -->
+
+```json
+{
+  "job_id": "9e2d4f6a8b0c1d3e5f7a9b1c3d5e7f90",
+  "kind": "transcription",
+  "status": "done",
+  "stage": "transcribe",
+  "error": null,
+  "created_at": "2026-12-08T09:00:00Z",
+  "updated_at": "2026-12-08T09:10:05Z",
+  "language": "en",
+  "duration_s": 9.8,
+  "purged_at": null,
+  "source": "youtube",
+  "title": "The roadmap, explained"
+}
+```
+
+A link job that failed: a direct link to `https://media.example.org/episodes/talk-42.mp3` whose
+audio was over the cap. The title is known from the link:
+
+<!-- api-v1-example:link-job-failed -->
+
+```json
+{
+  "job_id": "1a3c5e7f9b2d4f6a8c0e1b3d5f7a9c2e",
+  "kind": "transcription",
+  "status": "failed",
+  "stage": "fetch",
+  "error": "The audio is larger than this server's limit (EARMARK_MAX_AUDIO_MB).",
+  "created_at": "2026-12-08T09:10:05Z",
+  "updated_at": "2026-12-08T09:10:10Z",
+  "language": null,
+  "duration_s": null,
+  "purged_at": null,
+  "source": "url",
+  "title": "talk-42.mp3"
+}
 ```
 
 ## 13. POST /v1/calls
@@ -642,7 +735,7 @@ call it to check its token.
 - `label` names the holder of the token: `operator` for the server's token, otherwise the
   label the operator gave the person's token (1 to 32 characters of `a-z`, `0-9` and `-`). A
   client must not assume either.
-- `api_version` is this contract's version as a string, `"1.4"`. A client may compare it to
+- `api_version` is this contract's version as a string, `"1.5"`. A client may compare it to
   decide whether a route exists.
 
 ## 17. Tokens for each person
@@ -652,7 +745,7 @@ call it to check its token.
 - **Ownership.** Every job belongs to the token holder whose token created it. With any other
   token (the server's own included), `GET /v1/jobs/{id}`, its transcript, its summary and
   `DELETE` answer 404 `job not found`, exactly as for an id that does not exist.
-- **Dedupe and caches.** Dedupe (sections 2, 3 and 13) and shared transcripts (section 9)
+- **Dedupe and caches.** Dedupe (sections 2, 3, 13 and 19) and shared transcripts (section 9)
   apply within one token holder's jobs. Two people sending the same audio each get their own
   job, and each is transcribed. Neither can tell, from any answer or its timing, whether the
   other sent it.
@@ -694,7 +787,108 @@ wait while the model server loads it. It is a hint: a summary works without it.
 - **Since 1.4.** A client can read `api_version` from `GET /v1/whoami` (section 16) and skip
   this route on an older server.
 
-## 19. Revisions
+## 19. POST /v1/links
+
+Queues the transcription of the audio behind a link. The body is JSON only
+(`Content-Type: application/json`); anything else is 415. It is at most 64 KiB; larger is 413.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `url` | yes | An Apple Podcasts episode link, a YouTube video link, or a direct `http` or `https` link to an audio file. At most **2048 characters** after surrounding whitespace is stripped. An Apple or YouTube link may leave out `https://`; a direct link may not. |
+| `initial_prompt` | no | As in section 2. `null` or empty means none. |
+| `language` | no | As in section 2. `null` or empty means the language is detected. |
+
+Any other field is a 422. The token is the server's own or a person's (section 17).
+
+- **Checked at once.** The server classifies the link without contacting anything. A link that
+  is not one of the three kinds, an Apple link that is not one episode, a YouTube link that is
+  not one video, or a link with a user name or password is a 422 with a text from the list
+  below. A direct link is not checked for being audio, or for its address, until the job runs.
+- **The answer** is 202 `{"job_id", "status"}` with `Location: /v1/jobs/<job_id>`. A request
+  identical to one of the same token holder's that is queued, running, or done within the
+  server's dedupe window (600 s unless the operator changed it) returns that job's id.
+  Identical means the same link, the same `initial_prompt` and the same `language`. The same
+  link means: one Apple episode in the same store, whatever the link's slug or extra
+  parameters; one YouTube video in any of its link forms (`youtu.be/<id>`,
+  `youtube.com/watch?v=<id>`, `/shorts/<id>`, ...); a direct link with the same text apart from
+  its `#fragment`. A job that failed, was skipped or was deleted is never returned.
+- **The job** is of kind `transcription`, with `source` and `title` (section 5). It is
+  `queued`, then `running` through the stages `resolve`, `fetch` and `transcribe`. Each attempt
+  downloads the audio again, at most `EARMARK_MAX_AUDIO_MB` (1024 MiB unless the operator
+  changed it). The server never fetches from a private network address for a person's token.
+  Its transcript, its 409, 410 and 500 answers, and `DELETE` are as for an upload (sections 6
+  and 9); the transcript is shared with the holder's other jobs whose audio has the same bytes
+  and options, so a link sent again after the window usually finds its transcript already
+  made. Nothing is mailed or pushed.
+- **When it does not succeed**, the job ends `failed`, or `skipped` for an Apple episode that
+  has no public audio, and its `error` is one of the texts below, verbatim, never anything
+  else. A failure that may pass (a server that cannot be reached, an HTTP 5xx, YouTube limiting
+  requests) first puts the job back to `queued` with the same `error`, to be tried again later;
+  it is `failed` once no attempt is left.
+- **Since 1.5.** A client can read `api_version` from `GET /v1/whoami` (section 16). An older
+  server answers this route 404 `Not Found`.
+
+**Every fixed text of this route and of a link job.** When a request has several problems,
+`detail` joins their texts with `; `. Text in angle brackets varies.
+
+| Where | Text | When |
+|---|---|---|
+| 401 | `missing or invalid API token` | No, wrong or revoked token |
+| 413 | `request body is larger than 64 KiB` | A body over 64 KiB |
+| 415 | `send JSON (Content-Type: application/json) with the field url` | A body that is not JSON |
+| 422 | `request body is missing; send a JSON object with url` | An empty body |
+| 422 | `request body is not valid JSON` | A body that does not parse |
+| 422 | `request body must be a JSON object sent with Content-Type: application/json` | A body that is not an object |
+| 422 | `unknown field '<name>' (allowed: url, initial_prompt, language)` | Any other field |
+| 422 | `url is required` | No `url` |
+| 422 | `url must be a string` | `url` is not a string |
+| 422 | `initial_prompt must be a string` | `initial_prompt` is neither a string nor `null` |
+| 422 | `language must be a string` | `language` is neither a string nor `null` |
+| 422 | `url must not be empty` | A blank `url` |
+| 422 | `url is too long (at most 2048 characters)` | A `url` over the cap |
+| 422 | `That is not a valid link. Share a podcast episode, a YouTube video or a link to an audio file.` | Not a link of the three kinds, or a scheme other than http and https |
+| 422 | `This links to a whole show. Share a single episode instead.` | An Apple link to a whole show |
+| 422 | `This Apple link is not a podcast episode.` | An apple.com link that is not an episode |
+| 422 | `Links with a user name or password are not supported.` | A link with a user name or password |
+| 422 | `This YouTube link is not a single video. Share a video, not a channel, playlist or search.` | A YouTube link that is not one video |
+| 422 | `This YouTube link has no valid video id.` | A YouTube link whose video id is not valid |
+| 422 | `initial_prompt is too long (at most 1000 characters)` | A prompt over the cap |
+| 422 | `language must be a Whisper language code such as 'en'; leave it out to detect the language` | An unknown language |
+| 503 | `the job store is unavailable; try again shortly` | With `Retry-After: 5` |
+| `failed` | `A server on the way to the audio could not be reached, or the connection broke off.` | A server on the way could not be reached or broke off; retried first |
+| `failed` | `A server on the way to the audio answered with an error.` | A server answered with an HTTP error; a 5xx, 408 or 429 is retried first |
+| `failed` | `The link did not lead to audio that earmark can read.` | The link led to a web page or other text, or to audio that cannot be decoded |
+| `failed` | `The audio is larger than this server's limit (EARMARK_MAX_AUDIO_MB).` | The audio is over `EARMARK_MAX_AUDIO_MB` |
+| `failed` | `The link leads to a private network address, which earmark does not fetch.` | The link, or a redirect, leads to a private network address |
+| `failed` | `The link leads somewhere earmark does not fetch from: a scheme other than http or https, a user name or password, or too many redirects.` | A scheme other than http or https, a user name or password, or too many redirects |
+| `failed` | `Apple Podcasts has no public episode at this link.` | Apple has no such episode, or its feed lists no audio for it |
+| `failed` | `Apple Podcasts or the show's feed answered with something earmark cannot read.` | An Apple answer or the show's feed cannot be read |
+| `failed` | `YouTube did not deliver the audio of this video.` | yt-dlp could not reach YouTube or the download broke off; retried first |
+| `failed` | `No speech was found in the audio.` | The audio decodes but holds no speech |
+| `skipped` | `This show has no public RSS feed. It may be for subscribers only or exclusive to Apple Podcasts.` | The show has no public feed |
+| `skipped` | `This episode has no public audio in the show's feed. It may be for subscribers only or exclusive to Apple Podcasts.` | The episode has no public audio (subscribers only) |
+| `failed` | `This YouTube video is private.` | YouTube, `private` |
+| `failed` | `This YouTube video is for channel members only.` | YouTube, `members` |
+| `failed` | `This YouTube video is for YouTube Premium members only.` | YouTube, `premium` |
+| `failed` | `This YouTube video is age-restricted, and earmark does not sign in to YouTube.` | YouTube, `age` |
+| `failed` | `This YouTube video needs a signed-in account, and earmark does not sign in to YouTube.` | YouTube, `sign_in` |
+| `failed` | `This YouTube video is unavailable: it was removed, or never existed.` | YouTube, `removed` |
+| `failed` | `This YouTube video is not available in this server's country.` | YouTube, `geo` |
+| `failed` | `This is a live stream. Share it again once it has ended and YouTube has processed the recording.` | YouTube, `live` |
+| `failed` | `This premiere or live stream has not started yet. Share it again once it has aired.` | YouTube, `upcoming` |
+| `failed` | `This live stream has just ended and YouTube is still processing it. Share it again later.` | YouTube, `post_live` |
+| `failed` | `YouTube asked this server to sign in to prove it is not a bot, and earmark does not sign in. Share it again later.` | YouTube, `bot` |
+| `failed` | `YouTube is limiting requests from this server; earmark tries again in an hour.` | YouTube, `rate_limited`; retried first |
+| `failed` | `This YouTube link did not lead to a single video.` | YouTube, `not_video` |
+| `failed` | `YouTube would not play this video.` | YouTube, `refused` |
+| `failed` | `YouTube offered no audio-only stream for this video. yt-dlp may be out of date, or its JavaScript runtime missing: run earmark doctor (docs/deploy.md section 18).` | YouTube, `no_audio` |
+| `failed` | `yt-dlp could not read this video, which usually means it is out of date: upgrade it and rebuild the images (docs/deploy.md section 18).` | YouTube, `out_of_date` |
+| `failed` | `YouTube refused the download (HTTP 403), which usually means yt-dlp is out of date: upgrade it and rebuild the images (docs/deploy.md section 18).` | YouTube, `http_403` |
+| `failed` | `yt-dlp chose a stream outside YouTube's media hosts; nothing was downloaded.` | YouTube, `off_host` |
+| `failed` | `yt-dlp finished without writing the audio file; it may be out of date (docs/deploy.md section 18).` | YouTube, `nothing` |
+| `failed` | `The link could not be transcribed because of a problem on this server.` | Anything else |
+
+## 20. Revisions
 
 - **1.0** (step 36, 2026-11-28): transcriptions.
 - **1.1** (step 37, 2026-11-28): `kind`, the summary routes, the caps and section 8.
@@ -707,5 +901,7 @@ wait while the model server loads it. It is a hint: a summary works without it.
   `/v1`, `whoami`'s label. Additive.
 - **1.4** (step 42, 2026-12-06): `POST /v1/summaries/warm` and its states `loading` and
   `always_loaded`. Additive.
+- **1.5** (step 43, 2026-12-08): `POST /v1/links`, `source` and `title` on every job (`null`
+  except on a link job), and the list of a link's texts in section 19. Additive.
 
 <!-- api-v1:end -->

@@ -539,3 +539,61 @@ def test_factory_imports_no_summarize_client() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert proc.stdout.strip() == "['earmark.summarize', 'earmark.summarize.base']"
+
+
+def test_link_backends_guarded_when_private_fetch_on(tmp_path: Path) -> None:
+    from earmark.audio import HttpAudioFetcher
+    from earmark.resolve.resolver import AppleResolver
+
+    settings = _fake_settings(
+        tmp_path, allow_private_fetch=True, resolver_backend="apple", fetch_backend="http"
+    )
+    b = factory.build_backends(settings, ArtifactStore(tmp_path / "data"))
+    assert isinstance(b.resolver, AppleResolver)
+    assert isinstance(b.fetcher, HttpAudioFetcher)
+    assert isinstance(b.link_resolver, AppleResolver)
+    assert isinstance(b.link_fetcher, HttpAudioFetcher)
+    assert b.resolver.fetcher.allow_private is True
+    assert b.fetcher.fetcher.allow_private is True
+    assert b.link_resolver.fetcher.allow_private is False
+    assert b.link_fetcher.fetcher.allow_private is False
+    assert b.link_resolver is not b.resolver
+    assert b.link_fetcher is not b.fetcher
+    assert settings.allow_private_fetch is True  # the setting itself is untouched
+
+
+def test_link_backends_none_when_off(tmp_path: Path) -> None:
+    b = factory.build_backends(_fake_settings(tmp_path), ArtifactStore(tmp_path / "data"))
+    assert b.link_resolver is None
+    assert b.link_fetcher is None
+    off = _fake_settings(tmp_path, resolver_backend="apple", fetch_backend="http")
+    plain = factory.build_backends(off, ArtifactStore(tmp_path / "data"))
+    assert plain.link_resolver is None
+    assert plain.link_fetcher is None
+
+
+def test_worker_says_private_fetch_is_not_for_people(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="earmark.pipeline.factory"):
+        factory.build_worker(_fake_settings(tmp_path, allow_private_fetch=True))
+    assert "never to a person's" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="earmark.pipeline.factory"):
+        factory.build_worker(_fake_settings(tmp_path / "off"))
+    assert "never to a person's" not in caplog.text
+
+
+def test_link_jobs_module_imports_light() -> None:
+    code = (
+        "import sys\n"
+        "import earmark.link_jobs, earmark.pipeline.factory\n"
+        "heavy = {'httpx2', 'httpcore2', 'yt_dlp', 'defusedxml'}\n"
+        "heavy_modules = {'earmark.fetch', 'earmark.audio', 'earmark.resolve.resolver'}\n"
+        "print(sorted(m for m in sys.modules\n"
+        "             if m.split('.')[0] in heavy or m in heavy_modules))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert proc.stdout.strip() == "[]"

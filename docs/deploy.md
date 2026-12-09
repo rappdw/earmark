@@ -827,7 +827,8 @@ token holders.
   `EARMARK_ALLOW_PRIVATE_FETCH`.
 - Allow-list the host in the resolver (preferred). Containers use the host's resolver. Or
   set `EARMARK_ALLOW_PRIVATE_FETCH=true`, which turns off the private-address guard for
-  every feed and enclosure, so it is not recommended.
+  every feed and enclosure, so it is not recommended. A person's `/v1` link (20.10) is always
+  guarded, whatever this setting says.
 - The remote ASR, SMTP and ntfy servers do not need it.
 
 ## 12. Stopping, restarts, and leases
@@ -1244,7 +1245,7 @@ job and the worker warns at startup. The exact rules are in
 
 ### 20.8 Checking the token
 
-`GET /v1/whoami` answers `{"label":"operator","api_version":"1.4"}` for a good token (a
+`GET /v1/whoami` answers `{"label":"operator","api_version":"1.5"}` for a good token (a
 person's token answers its own label, section 20.9) and 401 for a wrong one. It creates nothing and touches no job, so a client can call it to check its
 token and to see which version of the API it is talking to:
 
@@ -1317,6 +1318,29 @@ service's environment, for example `sudo -u earmark ... earmark token add alex`.
   the unversioned routes. Two people who send the same audio each get a job and a transcription.
 - **What it does not hide.** Whoever administers the host can read `EARMARK_DATA_DIR`: every
   job row and every transcript. A remote ASR server, if configured, receives everyone's audio.
+
+### 20.10 A link
+
+`POST /v1/links` takes an Apple Podcasts episode link, a YouTube video link or a direct `http`
+or `https` link to an audio file, downloads the audio on the worker and transcribes it like an
+upload (step 43). There is nothing to set up: the image already has yt-dlp and Deno (section 18),
+and the worker already reaches the internet. Nothing is mailed or pushed. Each attempt downloads
+the audio again, at most `EARMARK_MAX_AUDIO_MB`; a link sent again after the dedupe window
+usually finds its transcript already made. A person's link is always fetched with the
+private-address guard, even when `EARMARK_ALLOW_PRIVATE_FETCH=true`; the operator's own follows
+the setting. A quick check:
+
+```bash
+curl -s -H "Authorization: Bearer $EARMARK_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"url": "https://media.example.org/episodes/talk-42.mp3"}' http://127.0.0.1:8787/v1/links
+# {"job_id":"9e2d4f6a8b0c1d3e5f7a9b1c3d5e7f90","status":"queued"}
+curl -s -H "Authorization: Bearer $EARMARK_API_TOKEN" http://127.0.0.1:8787/v1/jobs/<job_id>
+```
+
+The job shows its `source` and `title`. A job that does not succeed ends with one of a fixed set
+of texts in `error` (listed in `contract/api-v1.md` section 19), never an exception's or a
+server's own text; the worker's log has the detail. Trying a real Apple and YouTube link on the
+Spark is the operator's check.
 
 ## 21. Summaries on a local model
 
@@ -1601,7 +1625,8 @@ memory while Whisper has a file.
 `POST /v1/summaries/warm` asks earmark to have the summary model loaded before a summary is
 sent. With gpt-oss-120b, earshot measured about 80 seconds for a summary after Ollama had
 unloaded the model, nearly all of it the load, and 2.5 seconds with the model loaded. earshot
-calls the route when it submits audio for transcription and when a meeting ends, and ignores
+calls the route when it submits audio for transcription and when a user opens a meeting that has a
+transcript but no summary, and ignores
 every answer.
 
 - **The answer** comes at once, whatever the model server is doing: 202 `{"state": "loading"}`

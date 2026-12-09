@@ -439,7 +439,13 @@ ERROR_ROWS = [
         "(Content-Type: multipart/form-data)",
     ),
     (415, "the file does not look like audio: <…>"),
-    (422, "That is not a valid link. Share an episode from Apple Podcasts."),
+    (
+        422,
+        (
+            "That is not a valid link. Share a podcast episode, a YouTube video "
+            "or a link to an audio file."
+        ),
+    ),
     (422, "This links to a whole show. Share a single episode instead."),
     (422, "This Apple link is not a podcast episode."),
     (
@@ -1757,7 +1763,7 @@ def test_deploy_doc_person_tokens() -> None:
         "earmark_data",
     ):
         assert needle in text, needle
-    assert '"api_version":"1.4"' in _flat(section(deploy, "### 20.8 Checking the token"))
+    assert '"api_version":"1.5"' in _flat(section(deploy, "### 20.8 Checking the token"))
 
 
 def test_deploy_doc_gpu_build_cache() -> None:
@@ -1941,3 +1947,25 @@ def test_claude_md_secret_rule_names_the_oauth_values() -> None:
     flat = _flat(read_doc("CLAUDE.md"))
     for needle in ("OAuth client secret", "access token", "XOAUTH2 initial response"):
         assert needle in flat, needle
+
+
+def test_deploy_doc_v1_link() -> None:
+    deploy = read_doc("docs/deploy.md")
+    text = _flat(section(deploy, "### 20.10 A link"))
+    for needle in (
+        "POST /v1/links",
+        "curl",
+        "EARMARK_MAX_AUDIO_MB",
+        "There is nothing to set up",
+        "private-address guard",
+        "contract/api-v1.md",
+    ):
+        assert needle in text, needle
+    assert deploy.index("### 20.9 ") < deploy.index("### 20.10 ") < deploy.index("\n## 21. ")
+    assert "always guarded" in _flat(section(deploy, "## 11. Fetching and DNS filtering"))
+
+
+def test_deploy_doc_warm_points() -> None:
+    text = _flat(section(read_doc("docs/deploy.md"), "### 21.11 Warming the model"))
+    assert "opens a meeting" in text
+    assert "when a meeting ends" not in text

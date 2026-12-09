@@ -105,7 +105,7 @@ Update this table when a step passes verification. Each step is one commit title
 | 40 | A token for each person on /v1 | 39 | done |
 | 41 | Token commands never make a database; CTranslate2 build cached | 40 | done |
 | 42 | Warm the summary model: POST /v1/summaries/warm | 40 | done |
-| 43 | Transcribe a link on /v1: POST /v1/links | 42 | todo |
+| 43 | Transcribe a link on /v1: POST /v1/links | 42 | done |
 
 Steps 01–05 are strictly sequential and end with a walking skeleton: the whole pipeline
 running end to end on fakes. After that, each step replaces one fake with a real

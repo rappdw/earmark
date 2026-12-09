@@ -894,3 +894,26 @@ def test_classify_error_cause_cycle_terminates() -> None:
     a.cause = b
     mapped = classify_error(wrap(a), FAKE_ERRORS, [])
     assert isinstance(mapped, PermanentError)
+
+
+def test_link_failure_codes(tmp_path: Path) -> None:
+    def code(script: Script, **kwargs: Any) -> str | None:
+        source, _ = make_source(tmp_path / str(len(list(tmp_path.iterdir()))), script, **kwargs)
+        with pytest.raises((PermanentError, TransientError)) as caught:
+            source.resolve(ID)
+        return caught.value.link_failure
+
+    assert code(Script(extract_error=wrap(FakeTransportError("boom")))) == "youtube_failed"
+    assert code(Script(extract_error=wrap(FakeHTTPError(500)))) == "youtube_failed"
+    assert code(Script(extract_error=wrap(FakeHTTPError(404)))) == "youtube_failed"
+    assert code(Script(extract_error=wrap(FakeContentTooShortError("short")))) == "youtube_failed"
+    # A refusal has no code: its text is chosen by REFUSALS.
+    assert code(Script(extract_error=wrap(FakeHTTPError(403)))) is None
+
+    source, _ = make_source(
+        tmp_path / "big", playable(filesize=11 * MIB, filesize_approx=1), max_bytes=10 * MIB
+    )
+    source.resolve(ID)
+    with pytest.raises(PermanentError) as too_big:
+        source.download(ID, destination(tmp_path))
+    assert too_big.value.link_failure == "too_large"

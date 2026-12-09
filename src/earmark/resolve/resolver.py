@@ -14,6 +14,8 @@ from earmark.config import Settings
 from earmark.errors import PermanentError, SkipEpisode, TransientError
 from earmark.fetch import MIB, GuardedFetcher, PermanentFetchError, guarded_fetcher
 from earmark.models import Episode, EpisodeRef, episode_key
+from earmark.resolve.apple import NO_AUDIO_REASON as NO_AUDIO_REASON
+from earmark.resolve.apple import NO_FEED_REASON as NO_FEED_REASON
 from earmark.resolve.apple import parse_apple_url
 from earmark.resolve.apple_page import parse_episode_page
 from earmark.resolve.itunes import (
@@ -35,14 +37,6 @@ PAGE_PURPOSE: Final = "episode page"
 MAX_TITLE_CHARS: Final = 500
 MAX_DESCRIPTION_CHARS: Final = 20_000
 
-NO_FEED_REASON: Final = (
-    "This show has no public RSS feed. It may be for subscribers only "
-    "or exclusive to Apple Podcasts."
-)
-NO_AUDIO_REASON: Final = (
-    "This episode has no public audio in the show's feed. It may be for subscribers "
-    "only or exclusive to Apple Podcasts."
-)
 UNKNOWN_SHOW: Final = "Apple Podcasts has no show {show_id} in the '{country}' store."
 BAD_LOOKUP: Final = "Apple's lookup rejected the request for the '{country}' store (HTTP 400)."
 LOOKUP_REFUSED: Final = "Apple's lookup refused the request (HTTP 403), probably rate limiting."
@@ -122,15 +116,20 @@ class AppleResolver:
             )
         except PermanentFetchError as exc:
             if exc.status == 400:
-                raise PermanentError(BAD_LOOKUP.format(country=ref.country)) from exc
+                raise PermanentError(
+                    BAD_LOOKUP.format(country=ref.country), link_failure="not_found"
+                ) from exc
             if exc.status == 403:
-                raise TransientError(LOOKUP_REFUSED) from exc
+                raise TransientError(LOOKUP_REFUSED, link_failure="http_error") from exc
             raise
         result = parse_lookup(doc.content, ref.show_id, ref.episode_id)
         logger.debug("lookup listed %d episodes", result.episode_count)
         show = result.show
         if show is None:
-            raise PermanentError(UNKNOWN_SHOW.format(show_id=ref.show_id, country=ref.country))
+            raise PermanentError(
+                UNKNOWN_SHOW.format(show_id=ref.show_id, country=ref.country),
+                link_failure="not_found",
+            )
         feed_url = show.feed_url
         if feed_url is None:
             raise SkipEpisode(NO_FEED_REASON)
@@ -144,11 +143,11 @@ class AppleResolver:
             doc = self._fetcher.get(ref.url, max_bytes=self._max_bytes, purpose=PAGE_PURPOSE)
         except PermanentFetchError as exc:
             if exc.status in (404, 410):
-                raise PermanentError(not_found) from exc
+                raise PermanentError(not_found, link_failure="not_found") from exc
             raise
         episode = parse_episode_page(doc.content, ref.show_id, ref.episode_id)
         if episode is None:
-            raise PermanentError(not_found)
+            raise PermanentError(not_found, link_failure="not_found")
         return episode
 
     @staticmethod
@@ -162,7 +161,7 @@ class AppleResolver:
             return apple.audio_url
         if apple.subscriber_only:
             raise SkipEpisode(NO_AUDIO_REASON)
-        raise PermanentError(NOT_IN_FEED)
+        raise PermanentError(NOT_IN_FEED, link_failure="not_found")
 
 
 def _build_episode(

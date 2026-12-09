@@ -32,9 +32,12 @@ from earmark.errors import (
     TransientError,
 )
 from earmark.jobs import Claim, JobStore, LeaseLostError
+from earmark.link_jobs import link_failure_text
 from earmark.log import redact, scrub_urls
 from earmark.mail.message import DEFAULT_MAX_ATTACHMENT_BYTES, compose_mail
 from earmark.models import (
+    GUID_SHA256_PREFIX,
+    OPERATOR_OWNER,
     CallChannel,
     CallChannels,
     ChannelResult,
@@ -49,9 +52,15 @@ from earmark.models import (
     utc_now,
     youtube_key,
 )
-from earmark.pipeline.stages import Backends, OutgoingMail
+from earmark.pipeline.stages import AudioFetcher, Backends, OutgoingMail, Resolver
 from earmark.recipients import RecipientPolicy, mask_address
-from earmark.sources import audio_episode, sha256_file
+from earmark.sources import (
+    audio_episode,
+    clean_title,
+    content_episode,
+    sha256_file,
+    url_file_title,
+)
 from earmark.staging import Staging
 from earmark.summarize.base import (
     INPUT_CHANGED,
@@ -231,7 +240,7 @@ class Pipeline:
         retry_after_s: float | None = None,
     ) -> Job | None:
         """Write a failure outcome, then notify if the job is terminal."""
-        text = describe_error(exc, self._secrets)
+        text = link_failure_text(exc) if claim.job.is_link() else describe_error(exc, self._secrets)
         try:
             if skip:
                 job = self._jobs.skip(claim, text)
@@ -250,11 +259,80 @@ class Pipeline:
         for warning in warnings:
             self._jobs.add_warning(job_id, warning)
 
+    def _link_backends(self, job: Job) -> tuple[Resolver, AudioFetcher]:
+        """The operator's link job follows EARMARK_ALLOW_PRIVATE_FETCH; a person's never does."""
+        b = self._b
+        if job.owner == OPERATOR_OWNER:
+            return b.resolver, b.fetcher
+        return b.link_resolver or b.resolver, b.link_fetcher or b.fetcher
+
+    def _link_work(self, claim: Claim, state: _RunState) -> Transcript:
+        """A /v1 link job: resolve the link, download its audio, transcribe it by its bytes.
+
+        Never uses ``fetcher.fetch`` or the ``episodes/`` cache: the transcript is keyed by the
+        downloaded bytes and the request's options, per owner, as an upload's is.
+        """
+        job = claim.job
+        jobs = self._jobs
+        b = self._b
+        staging = self._staging
+        if job.url is None:
+            raise PermanentError("link job without a url")
+        options = job.decode_options()
+        if options is None:  # unreachable: a link job is delivery-free
+            raise PermanentError("a link job without decode options")
+        resolver, fetcher = self._link_backends(job)
+
+        jobs.set_stage(claim, "resolve")
+        audio_url = job.url
+        video_id = ""
+        title: str | None
+        if job.source == "apple_podcasts":
+            resolved = resolver.resolve(job.url)
+            title = clean_title(resolved.title)
+            audio_url = resolved.audio_url
+            if not audio_url:
+                raise PermanentError("the episode has no audio URL", link_failure="not_found")
+        elif job.source == "youtube":
+            video_id = video_id_from_canonical(job.url)
+            resolved = b.youtube.resolve(video_id)
+            if resolved.source != "youtube" or resolved.key != youtube_key(video_id):
+                raise PermanentError("the YouTube source returned another video")
+            title = clean_title(resolved.title)
+        else:
+            title = url_file_title(job.url)
+        jobs.set_link_title(claim, title)
+
+        jobs.set_stage(claim, "fetch")
+        staging.clear_download(job.id)
+        destination = staging.download_destination(job.id)
+        if job.source == "youtube":
+            audio = b.youtube.download(video_id, destination)
+        else:
+            audio = fetcher.download(audio_url, destination)
+
+        content = content_episode(sha256_file(audio))
+        jobs.set_link_content(claim, content.guid.removeprefix(GUID_SHA256_PREFIX), content.key)
+        state.episode = content
+        transcript = b.transcriber.cached(content, options)
+        if transcript is None:
+            jobs.set_stage(claim, "transcribe")
+            transcript = b.transcriber.transcribe(content, audio, options)
+        else:
+            logger.info("job %s: transcript for %s is cached", job.id, content.key)
+        if transcript.episode_key != content.key:
+            raise PermanentError("transcriber returned a transcript for another episode")
+        self._warn(job.id, transcript.warnings)
+        return transcript
+
     def _stage_work(self, claim: Claim, state: _RunState) -> Transcript:
         job = claim.job
         jobs = self._jobs
         b = self._b
         staging = self._staging
+
+        if job.is_link():
+            return self._link_work(claim, state)
 
         jobs.set_stage(claim, "resolve")
         audio: Path | None = None

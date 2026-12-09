@@ -62,6 +62,11 @@ NOT_A_SUMMARY_CALL: Final = (
     "this job is a call; fetch its transcript from /v1/jobs/{job_id}/transcript"
 )
 
+LINK_MAX_BODY_BYTES: Final = 64 * 1024
+LINK_BODY_TOO_LARGE: Final = "request body is larger than 64 KiB"
+LINK_ONLY_JSON: Final = "send JSON (Content-Type: application/json) with the field url"
+LINK_MISSING_BODY: Final = "request body is missing; send a JSON object with url"
+
 SUMMARIES_OFF: Final = "summaries are not configured on this server (EARMARK_LLM_BACKEND)"
 SUMMARY_ONLY_JSON: Final = (
     "send JSON (Content-Type: application/json) with the fields transcript and instructions"
@@ -291,6 +296,8 @@ def read_v1_transcript(
     if job.kind == "summary":
         raise TranscriptUnavailable("not_ready", NOT_A_TRANSCRIPTION)
     _check_readable(job)
+    if job.content_sha256 is None:  # a done link job has it; never let a gap escape as a 500
+        raise TranscriptUnavailable("unreadable", V1_UNREADABLE)
     dkey = _dkey(job)
     if not artifacts.has_decoded(dkey):
         raise TranscriptUnavailable("gone", V1_GONE)

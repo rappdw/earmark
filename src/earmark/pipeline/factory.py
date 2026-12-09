@@ -189,7 +189,20 @@ def build_backends(
     ):
         raise ConfigError(problems)
     ctx = BuildContext(settings=settings, artifacts=artifacts, clock=clock)
+    link_resolver: Resolver | None = None
+    link_fetcher: AudioFetcher | None = None
+    if settings.allow_private_fetch:
+        # A person's link job always gets the private-address guard (step 43).
+        guarded = BuildContext(
+            settings=settings.model_copy(update={"allow_private_fetch": False}),
+            artifacts=artifacts,
+            clock=clock,
+        )
+        link_resolver = resolver(guarded)
+        link_fetcher = fetcher(guarded)
     return Backends(
+        link_resolver=link_resolver,
+        link_fetcher=link_fetcher,
         resolver=resolver(ctx),
         fetcher=fetcher(ctx),
         youtube=youtube(ctx),
@@ -240,6 +253,11 @@ def build_worker(
         max_attachment_bytes=settings.max_attachment_mb * 1024 * 1024,
         recipient_policy=settings.recipient_policy(),
     )
+    if settings.allow_private_fetch:
+        logger.info(
+            "EARMARK_ALLOW_PRIVATE_FETCH is on: it applies to mail jobs and the operator's "
+            "/v1 links, never to a person's"
+        )
     logger.info(
         "backends: resolver=%s fetch=%s youtube=%s asr=%s mail=%s notify=%s llm=%s",
         settings.resolver_backend,

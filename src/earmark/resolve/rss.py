@@ -18,7 +18,7 @@ from xml.etree.ElementTree import Element
 import defusedxml
 from defusedxml.ElementTree import ParseError, fromstring
 
-from earmark.errors import PermanentError
+from earmark.errors import LinkFailure, PermanentError
 from earmark.resolve.itunes import http_audio_url
 from earmark.resolve.text import normalize_title
 
@@ -61,6 +61,8 @@ class Match:
 
 
 class FeedFormatError(PermanentError):
+    link_failure: LinkFailure | None = "apple_unreadable"
+
     def __init__(self, message: str, *, host: str | None) -> None:
         super().__init__(message)
         self.host = host

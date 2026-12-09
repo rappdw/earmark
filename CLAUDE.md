@@ -26,7 +26,9 @@ no push. A `/v1` warm request (step 42, `POST /v1/summaries/warm`) has the API p
 local model server to load the summary model, after answering; that is the API's only outbound
 call. On the Spark the worker runs the GPU image (`Dockerfile.gpu`, step 26),
 which builds CTranslate2 with CUDA. A `/v1` upload is transcribed and kept for its client,
-with no mail and no push. A `/v1` call (step 39) is the two channels of a call recording,
+with no mail and no push. A link on `/v1` (an Apple Podcasts episode, a YouTube video or a direct
+audio URL, `POST /v1/links`, step 43) is downloaded, transcribed and kept for its client the same
+way. A `/v1` call (step 39) is the two channels of a call recording,
 transcribed one after the other, with a silent channel skipped and the near copies of remote
 speech dropped from the merged transcript; `GET /v1/whoami` checks a token. From step 40 the
 operator can issue a `/v1` token to each person (`earmark token`); a person's jobs, dedupe and
@@ -129,7 +131,7 @@ The whole repo's layout is "Repo layout" in `docs/ARCHITECTURE.md`.
   written acceptance of a risk, warned about at startup and by doctor. earmark never
   defaults the recipient or the sender. A `/v1` job has no `to`, sends nothing, and has the
   bearer token as its only gate.
-- **`/v1` is a contract** (step 36): `contract/api-v1.md`, pinned by hash, at 1.4 with
+- **`/v1` is a contract** (step 36): `contract/api-v1.md`, pinned by hash, at 1.5 with
   per-person tokens (step 40); additive changes only; a breaking change is `/v2`; the
   unversioned routes stay as they are.
 - **Mail follows the contract exactly** (step 25): `contract: 2` since step 32 (contract 1

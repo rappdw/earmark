@@ -5,6 +5,7 @@ import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -919,7 +920,6 @@ def test_enqueue_v1_validates(store: JobStore) -> None:
 
     good = _v1_new()
     for bad in (
-        replace(good, source="url", url="https://a.test/x", upload_file=None, content_sha256=None),
         replace(good, to="you@example.org"),
         replace(good, instructions="x"),
         replace(good, title="t"),
@@ -1145,3 +1145,123 @@ def test_mark_purged_summary_refuses_active_and_frees_the_key(
     store.mark_purged(job.id)
     assert raw(tmp_path, "SELECT dedupe_key FROM jobs")[0]["dedupe_key"] == "purged:" + job.id
     assert store.enqueue(_summary_new()).created
+
+
+# -- step 43: link jobs --------------------------------------------------------------------------
+
+LINK_URL = "https://media.example.org/episodes/talk-42.mp3"
+
+
+def _link_new(**kw: Any) -> NewJob:
+    fields: dict[str, Any] = {
+        "source": "url",
+        "to": None,
+        "url": LINK_URL,
+        "delivery": "none",
+    }
+    fields.update(kw)
+    return NewJob(**fields)
+
+
+def test_link_validate(store: JobStore) -> None:
+    from dataclasses import replace
+
+    good = _link_new()
+    assert store.enqueue(good).created
+    for bad in (
+        replace(good, to="you@example.org"),
+        replace(good, instructions="x"),
+        replace(good, title="t"),
+        replace(good, upload_file="a" * 32 + ".mp3"),
+        replace(good, upload_name="a.mp3"),
+        replace(good, content_sha256="ab" * 32),
+        replace(good, url=None),
+        replace(good, url="  "),
+        replace(good, kind="call"),
+        replace(good, kind="summary"),
+    ):
+        with pytest.raises(ValueError, match=r"link job|recipient|url|decode"):
+            store.enqueue(bad)
+    for source in ("apple_podcasts", "youtube"):
+        assert store.enqueue(replace(good, source=source, url=f"https://x/{source}")).created
+
+
+def test_link_dedupe_key_distinct() -> None:
+    from earmark.jobs import (
+        _call_dedupe_key,
+        _dedupe_key,
+        _link_dedupe_key,
+        _summary_dedupe_key,
+        _v1_dedupe_key,
+    )
+
+    sha = "ab" * 32
+    link = _link_dedupe_key("url", sha, None, None)
+    others = {
+        _v1_dedupe_key(sha, None, None),
+        _summary_dedupe_key(sha),
+        _call_dedupe_key(sha, sha, None, None, True),
+        _dedupe_key("ingest", "url", sha, "x@example.org", ""),
+        _dedupe_key("ingest", "url", LINK_URL, "x@example.org", ""),
+    }
+    assert link not in others
+    owner = "a" * 32
+    keys = {
+        _link_dedupe_key("url", LINK_URL, None, None),
+        _link_dedupe_key("url", LINK_URL, "p", None),
+        _link_dedupe_key("url", LINK_URL, None, "en"),
+        _link_dedupe_key("youtube", LINK_URL, None, None),
+        _link_dedupe_key("url", LINK_URL, None, None, owner),
+    }
+    assert len(keys) == 5
+
+
+def test_set_link_title_rules(store: JobStore) -> None:
+    store.enqueue(_link_new())
+    claim = claim_one(store)
+    store.set_link_title(claim, "talk-42.mp3")
+    assert store.get(claim.job.id).title == "talk-42.mp3"  # type: ignore[union-attr]
+    store.set_link_title(claim, None)
+    assert store.get(claim.job.id).title is None  # type: ignore[union-attr]
+    store.set_link_title(claim, "t" * 200)
+    for bad in ("", "t" * 201, "a\nb", "a\tb", "a\x1bb"):
+        with pytest.raises(ValueError, match="1 to 200 characters"):
+            store.set_link_title(claim, bad)
+
+
+def test_set_link_content_fenced(store: JobStore, clock: MutableClock) -> None:
+    from earmark.jobs import LeaseLostError
+
+    store.enqueue(_link_new())
+    claim = claim_one(store)
+    store.set_link_content(claim, "ab" * 32, "cd" * 10)
+    job = store.get(claim.job.id)
+    assert job is not None
+    assert (job.content_sha256, job.episode_key) == ("ab" * 32, "cd" * 10)
+    store.set_link_content(claim, "ef" * 32, "01" * 10)  # a retry overwrites
+    assert store.get(claim.job.id).content_sha256 == "ef" * 32  # type: ignore[union-attr]
+    for sha, key in (("zz" * 32, "cd" * 10), ("ab" * 31, "cd" * 10), ("ab" * 32, "cd")):
+        with pytest.raises(ValueError, match="must be"):
+            store.set_link_content(claim, sha, key)
+    store.release(claim)
+    with pytest.raises(LeaseLostError):
+        store.set_link_content(claim, "ab" * 32, "cd" * 10)
+    with pytest.raises(LeaseLostError):
+        store.set_link_title(claim, "x")
+
+
+def test_mark_purged_clears_link_and_title(tmp_path: Path, store: JobStore) -> None:
+    job = store.enqueue(_link_new(initial_prompt="p")).job
+    claim = claim_one(store)
+    store.set_link_title(claim, "Talk 42")
+    store.set_link_content(claim, "ab" * 32, "cd" * 10)
+    store.complete(claim, JobResult(duration_s=1.0))
+    [purged] = store.mark_purged(job.id)
+    assert purged.url is None
+    assert purged.title is None
+    assert purged.initial_prompt is None
+    assert purged.source == "url"
+    assert purged.is_link()
+    row = raw(tmp_path, "SELECT url, title, initial_prompt FROM jobs")[0]
+    assert (row["url"], row["title"], row["initial_prompt"]) == (None, None, None)
+    assert store.mark_purged(job.id) == [purged]

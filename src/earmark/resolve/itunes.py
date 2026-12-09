@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Final
 from urllib.parse import urlsplit
 
-from earmark.errors import TransientError
+from earmark.errors import LinkFailure, TransientError
 from earmark.models import EpisodeRef
 
 LOOKUP_URL: Final = "https://itunes.apple.com/lookup"
@@ -46,6 +46,8 @@ class LookupResult:
 
 class LookupFormatError(TransientError):
     """Apple's lookup answered with something that is not the expected JSON."""
+
+    link_failure: LinkFailure | None = "apple_unreadable"
 
 
 def lookup_params(ref: EpisodeRef) -> dict[str, str]:
